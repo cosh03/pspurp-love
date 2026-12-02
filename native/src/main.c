@@ -31,8 +31,8 @@
 #include "lauxlib.h"
 #include "lualib.h"
 
-/* The module name stays "Balatro" (historical): the PSPURP HOME-menu plugin finds the LÖVE player by it. */
-PSP_MODULE_INFO("Balatro", 0, 1, 0);
+/* Module name: the PSPURP HOME-menu plugin finds the LÖVE player by it (it also accepts the old name "Balatro"). */
+PSP_MODULE_INFO("PSPURP LOVE", 0, 1, 0);
 PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER | THREAD_ATTR_VFPU);
 PSP_HEAP_SIZE_KB(-1024);
 #include <pspgu.h>
