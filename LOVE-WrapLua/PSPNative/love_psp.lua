@@ -2209,6 +2209,9 @@ if CTL then
             local name, sign = arg:match("^(%a+)([+-]?)$")
             if name and gp.axes[name] then
                 local v = down and (sign == "-" and -1 or 1) or 0
+                -- held by a button: the stick feed below leaves this axis alone until release
+                gp.axis_held = gp.axis_held or {}
+                gp.axis_held[name] = down and v or nil
                 if gp.axes[name] ~= v then gp.axes[name] = v; event.push("gamepadaxis", joy, name, v) end
             end
         elseif kind == "sys" and down then
@@ -2299,7 +2302,9 @@ function event.pump()
     prev_mask = mask
     -- with the mouse on, the stick still feeds the axes of a game that reads them (it moves with the stick there)
     if (not mouse.on or axes_read or love.gamepadaxis or love.joystickaxis) and not (CTL and CTL.stick ~= "analog" and CTL.stick ~= "mouse") then
-        axis_event("leftx", lx); axis_event("lefty", ly)
+        local ah = gp.axis_held
+        if not (ah and ah.leftx) then axis_event("leftx", lx) end
+        if not (ah and ah.lefty) then axis_event("lefty", ly) end
     end
     if autoplay_co and coroutine.status(autoplay_co) ~= "dead" then
         local ok, err = coroutine.resume(autoplay_co)
