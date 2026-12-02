@@ -2018,9 +2018,12 @@ end
 -- none; mouse.<INPUT> actions are added while the virtual mouse is on. stick = analog (axes) / mouse (the virtual
 -- mouse starts on) / dpad (the stick is the d-pad inputs) / off. The reserved chords (Select+L, Select+R,
 -- L+R+Start, HOME) stay as they are.
+-- Stage 3 (live): the HOME menu's Controls page saves a new controls.cfg and signals; native.controls_changed()
+-- is true once after that and event.pump rebuilds CTL from the file (ctl_reload below), releasing what the old map
+-- held first.
 local CTL
-do
-    local c = N.controls and N.controls(PSP_GAME_DIR or ".")
+local function ctl_build(c, reload)
+    local CTL
     if type(c) == "table" then
         local function parse(v)
             local list = {}
@@ -2043,10 +2046,12 @@ do
                 for _, a in ipairs(l) do if a[1] == "key" then CTL.keys = true end end
             end
         end
-        if PSP_LOG then PSP_LOG("controls: " .. tostring(c.name) .. " (" .. tostring(c.preset) .. "), stick " .. CTL.stick .. ", mouse " .. CTL.mouse) end
+        if PSP_LOG and not reload then PSP_LOG("controls: " .. tostring(c.name) .. " (" .. tostring(c.preset) .. "), stick " .. CTL.stick .. ", mouse " .. CTL.mouse) end
         if native.lastrun then native.lastrun("note", "controls " .. tostring(c.preset) .. " stick=" .. CTL.stick .. " mouse=" .. CTL.mouse) end
     end
+    return CTL
 end
+CTL = ctl_build(N.controls and N.controls(PSP_GAME_DIR or "."))
 PSP_CONTROLS = CTL   -- extras.lua: no pad-to-keyboard table when the game has its own mapping
 
 -- ----------------------------------------------------------------------- virtual mouse
@@ -2086,6 +2091,12 @@ do
         publish()
     end
     mouse.set_on = set_on
+    -- after a live controls reload: the new file's mouse / stick start state, unless the owner chose with Select+R
+    function mouse.apply_ctl()
+        if cfg_mode or not CTL then return end
+        if CTL.mouse == "on" or (CTL.mouse ~= "off" and CTL.stick == "mouse") then set_on(true, "controls.cfg")
+        elseif CTL.mouse == "off" then set_on(false, "controls.cfg") end
+    end
     if cfg_mode == "on" then set_on(true, "mouse.cfg") elseif cfg_mode == "off" then mouse.decided = true
     elseif CTL and (CTL.mouse == "on" or (CTL.mouse ~= "off" and CTL.stick == "mouse")) then set_on(true, "controls.cfg")
     elseif CTL and CTL.mouse == "off" then mouse.decided = true
@@ -2094,6 +2105,7 @@ do
     publish()
     function mouse.toggle()
         set_on(not mouse.on, "Select+R")
+        cfg_mode = mouse.on and "on" or "off"
         local o = io.open("mouse.cfg", "w"); if o then o:write(mouse.on and "on\n" or "off\n"); o:close() end
     end
     local function used() if not mouse.decided and not mouse.used then mouse.used = true end end
@@ -2183,8 +2195,8 @@ function g._drawCursor()
     g.setColor(r, gg, b, a)
 end
 -- controls.cfg: an input goes down / up; the actions run at the press are the ones undone at the release
-local ctl_input
-if CTL then
+local ctl_input, ctl_release_all
+do
     local held, loud, pads, active = {}, {}, {}, {}
     local function key(k, down, quiet)
         held[k] = (held[k] or 0) + (down and 1 or -1); if held[k] <= 0 then held[k] = nil end
@@ -2230,25 +2242,55 @@ if CTL then
             if list then for _, a in ipairs(list) do run(a, false) end end
         end
     end
-    if CTL.keys then
-        local function down(...)
-            for i = 1, select("#", ...) do
-                local k = select(i, ...)
-                if type(k) == "table" then for _, kk in ipairs(k) do if held[kk] then return true end end
-                elseif held[k] then return true end
-            end
-            return false
-        end
-        love.keyboard.isDown = down
-        love.keyboard.isScancodeDown = down
-        love.keyboard.hasKeyboard = function() return true end
+    -- the inputs down now (under the map they were pressed with) all go up: before a live reload
+    ctl_release_all = function()
+        for m in pairs(active) do ctl_input(m, false) end
     end
+    -- love.keyboard answers from the controls.cfg keys while the current file sends any (CTL.keys), else as before
+    local function down(...)
+        for i = 1, select("#", ...) do
+            local k = select(i, ...)
+            if type(k) == "table" then for _, kk in ipairs(k) do if held[kk] then return true end end
+            elseif held[k] then return true end
+        end
+        return false
+    end
+    local kb = love.keyboard
+    local o_down, o_sdown, o_has = kb.isDown, kb.isScancodeDown, kb.hasKeyboard
+    kb.isDown = function(...) if CTL and CTL.keys then return down(...) end return o_down(...) end
+    kb.isScancodeDown = function(...) if CTL and CTL.keys then return down(...) end return o_sdown(...) end
+    kb.hasKeyboard = function() if CTL and CTL.keys then return true end return o_has() end
+end
+-- live reload (stage 3): what the old map holds goes up, the new file is read and applied (buttons, stick, mouse
+-- start state); the PSP buttons held at the swap stay ignored until let go (ctl_block), so nothing sticks down and
+-- nothing is pressed twice
+local ctl_block = 0
+local function ctl_reload()
+    if CTL then ctl_release_all()
+    else
+        for _, b in ipairs(BUTTONS) do
+            if bit.band(prev_mask, b[1]) ~= 0 and b[1] ~= 0x1 and gp.down[b[2]] then btn_event(b[2], false) end
+        end
+    end
+    for b in pairs(mouse.down) do mouse.down[b] = nil; event.push("mousereleased", mouse.x, mouse.y, b, false, 1) end
+    gp.axis_held = nil
+    prev_mask, sel_chord, l_eaten, r_eaten = 0, false, false, false
+    ctl_block = 0x7fffffff
+    CTL = ctl_build(N.controls(PSP_GAME_DIR or "."), true)
+    PSP_CONTROLS = CTL
+    if PSP_CONTROLS_SEEN then PSP_CONTROLS_SEEN(CTL) end
+    mouse.apply_ctl()
+    axis_event("leftx", 0); axis_event("lefty", 0)
+    local line = "controls: reloaded (preset " .. (CTL and tostring(CTL.preset) or "built-in") .. ")"
+    PSP_LOG(line)
+    if native.lastrun then native.lastrun("note", line) end
 end
 local sent_added = false
 function event.pump()
     if not sent_added then sent_added = true; event.push("joystickadded", joy) end
     frame_no = frame_no + 1
     local mask, lx, ly = N.pad()
+    if N.controls_changed and N.controls_changed() then ctl_reload() end
     if CTL then
         local st = CTL.stick
         if st == "off" then lx, ly = 0, 0
@@ -2261,6 +2303,7 @@ function event.pump()
             lx, ly = 0, 0
         end
     end
+    if ctl_block ~= 0 then ctl_block = bit.band(ctl_block, mask); mask = mask - bit.band(mask, ctl_block) end
     if not mouse.decided and frame_no > 1 then mouse_auto() end
     if mouse.on then
         mouse_step(mask, prev_mask, lx, ly)

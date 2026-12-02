@@ -491,21 +491,34 @@ love.keyboard.hasScreenKeyboard = love.keyboard.hasScreenKeyboard or function() 
 -- arrow and its WASD key, so two-player games on one keyboard start both players).
 --   d-pad  up/w down/s left/a right/d     Cross space (also return, z)   Circle x (also backspace)
 --   Square c (also lshift)   Triangle v (also tab)   Start return   L q   R e
--- (a game with its own controls.cfg gets its keys from it instead: love_psp.lua, PSP_CONTROLS)
+-- (a game with its own controls.cfg gets its keys from it instead: love_psp.lua, PSP_CONTROLS; checked every frame,
+-- since the HOME menu can add or remove that file while the game runs)
 local PAD_KEYS   -- the table below when that mode is on (controls-seen.txt: the keys the pad sends)
-if (PSP_CONFIG or {}).keyboard and not PSP_CONTROLS then
+if (PSP_CONFIG or {}).keyboard then
     local KEYS = {   -- mask, keys (held), number of them sent as events
         { 0x10, { "up", "w" }, 2 }, { 0x40, { "down", "s" }, 2 }, { 0x80, { "left", "a" }, 2 }, { 0x20, { "right", "d" }, 2 },
         { 0x4000, { "space", "return", "z" }, 1 }, { 0x2000, { "x", "backspace" }, 1 }, { 0x8000, { "c", "lshift" }, 1 },
         { 0x1000, { "v", "tab" }, 1 }, { 0x8, { "return" }, 1 }, { 0x100, { "q" }, 1 }, { 0x200, { "e" }, 1 },
     }
-    local held, prev = {}, 0
+    local held, prev, ctl = {}, 0, false
     local band = bit.band
     local ev = love.event
     local pump = ev.pump
     function ev.pump(...)
         local r = pump(...)
         local mask = N.pad()
+        if PSP_CONTROLS then   -- controls.cfg sends the keys: what this table holds goes up
+            if not ctl then
+                ctl = true
+                for _, k in ipairs(KEYS) do
+                    if band(prev, k[1]) ~= 0 then
+                        for i, key in ipairs(k[2]) do if i <= k[3] then ev.push("keyreleased", key, key, false) end end
+                    end
+                end
+                held, prev = {}, 0
+            end
+            return r
+        elseif ctl then ctl = false; prev = mask end   -- back to this table: buttons held now wait for a release
         if mask ~= prev then
             for _, k in ipairs(KEYS) do
                 local was, now = band(prev, k[1]) ~= 0, band(mask, k[1]) ~= 0
@@ -529,8 +542,10 @@ if (PSP_CONFIG or {}).keyboard and not PSP_CONTROLS then
         end
         return false
     end
-    love.keyboard.isDown = down
-    love.keyboard.isScancodeDown = down
+    local kb = love.keyboard
+    local o_down, o_sdown = kb.isDown, kb.isScancodeDown   -- love_psp.lua's: the controls.cfg keys
+    kb.isDown = function(...) if PSP_CONTROLS then return o_down(...) end return down(...) end
+    kb.isScancodeDown = function(...) if PSP_CONTROLS then return o_sdown(...) end return down(...) end
     love.keyboard.hasKeyboard = function() return true end
     PAD_KEYS = KEYS
 end
@@ -543,12 +558,16 @@ end
 do
     local kb = love.keyboard
     local seen, loaded, count = {}, false, 0
-    if PSP_CONTROLS then
-        for _, t in ipairs({ PSP_CONTROLS.act, PSP_CONTROLS.mouse_act }) do
+    -- the keys a controls.cfg sends count as seen (love_psp.lua calls it again after a live reload)
+    function PSP_CONTROLS_SEEN(ctl)
+        if not ctl then return end
+        for _, t in ipairs({ ctl.act, ctl.mouse_act }) do
             for _, list in pairs(t) do
                 for _, a in ipairs(list) do if a[1] == "key" then seen[a[2]] = true end end
             end
         end
+    end
+    if PSP_CONTROLS then PSP_CONTROLS_SEEN(PSP_CONTROLS)
     elseif PAD_KEYS then
         for _, k in ipairs(PAD_KEYS) do for _, key in ipairs(k[2]) do seen[key] = true end end
     end

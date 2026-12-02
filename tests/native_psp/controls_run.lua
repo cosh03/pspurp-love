@@ -22,6 +22,13 @@ end
 local mask, lx, ly = 0, 0, 0
 N.pad = function() return mask, lx, ly end
 local asked
+local changed = false   -- stage 3: the HOME menu's signal (native.controls_changed)
+N.controls_changed = function() local c = changed; changed = false; return c end
+local CUSTOM = { engine = "love", preset = "love-gamepad", name = "Test", stick = "dpad", mouse = "off",
+                 act = { UP = "pad:dpup", DOWN = "pad:dpdown", LEFT = "pad:dpleft", RIGHT = "pad:dpright",
+                         CROSS = "key:j", CIRCLE = "pad:b ~key:k", SQUARE = "pad:x", TRIANGLE = "none",
+                         L = "pad:leftshoulder", R = "pad:rightshoulder", START = "pad:start key:return", SELECT = "key:escape" },
+                 mouse_act = { CROSS = "mouse:1", L = "wheel:up" } }
 if case == "custom" then
     -- what native.controls returns for a controls.cfg filled from the love-gamepad preset
     N.controls = function(dir)
@@ -68,6 +75,19 @@ if case == "none" then
             frame(0x1); eq(frame(0x101), "keypressed q"); eq(frame(0x1), "keyreleased q"); eq(frame(0), "")   -- (the keyboard table ignores chords, as before)
         end)
         it("the stick feeds the axes", function() eq(frame(0, 1, 0), "gamepadaxis leftx"); eq(frame(0, 0, 0), "gamepadaxis leftx") end)
+        it("live reload to a controls.cfg: held Cross goes up, stays ignored until let go, then sends key:j", function()
+            eq(frame(0x4000), "gamepadpressed a,keypressed space")
+            local c2 = {}; for k, v in pairs(CUSTOM) do c2[k] = v end
+            c2.act = { CROSS = "key:y", LEFT = "pad:dpleft" }   -- (not j or h: the controls-seen tests below need them unsent)
+            N.controls = function() return c2 end; changed = true
+            eq(frame(0x4000), "gamepadreleased a,keyreleased space")
+            ok(not joy:isGamepadDown("a")); ok(not love.keyboard.isDown("space")); ok(not love.keyboard.isDown("y"))
+            eq(frame(0x4000), ""); eq(frame(0), "")
+            eq(frame(0x4000), "keypressed y"); ok(love.keyboard.isDown("y")); eq(frame(0), "keyreleased y")
+            eq(frame(0, -1, 0), "gamepadpressed dpleft"); frame(0)   -- stick = dpad now
+            N.controls = function() return nil end; changed = true
+            eq(frame(0), ""); eq(frame(0x4000), "gamepadpressed a,keypressed space"); frame(0)   -- and back
+        end)
         it("mouse on (Select+R): Cross = button 1, L = wheel up", function()
             frame(0x1); frame(0x201); frame(0x1); frame(0)
             eq(frame(0x4000), "mousepressed 240 136,gamepadpressed a,keypressed space"); frame(0)
@@ -103,6 +123,16 @@ else
         end)
         it("a key held by two inputs: one press, released with the last", function()
             eq(frame(0x8), "gamepadpressed start,keypressed return"); ok(love.keyboard.isDown("return")); frame(0)
+        end)
+        it("live reload: Cross = pad:a now; held keys/mouse go up first; the mouse keeps the Select+R choice", function()
+            eq(frame(0x4000), "keypressed j,mousepressed 240 136")
+            local c2 = {}; for k, v in pairs(CUSTOM) do c2[k] = v end
+            c2.preset = "love-test2"; c2.act = { CROSS = "pad:a" }; c2.mouse_act = {}
+            N.controls = function() return c2 end; changed = true
+            eq(frame(0x4000), "keyreleased j,mousereleased 240 136")
+            ok(not love.keyboard.isDown("j")); ok(not love.mouse.isDown(1))
+            eq(frame(0), ""); eq(frame(0x4000), "gamepadpressed a"); eq(frame(0), "gamepadreleased a")
+            eq(frame(0x2000), ""); frame(0)   -- CIRCLE is no longer mapped (the file fills nothing else here)
         end)
     end)
 end

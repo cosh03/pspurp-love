@@ -71,6 +71,24 @@ int pspurp_controls_label(const char *value, char *out, int len);
 /* The i-th system shortcut line (reserved, not remappable) for an engine, NULL past the end. */
 const char *pspurp_controls_system(const char *engine, int i);
 
+/* ---- stage 3: writing + live apply ------------------------------------------------------------------------------
+ * The HOME menu edits a game's controls in-game: it writes controls.cfg with pspurp_controls_write_file() (text to
+ * "<path>.new", then remove + rename: a reader that finds only the .new file takes that one) and then calls
+ * pspurp_controls_signal(), which sets the "PSPURP_CTL" event flag of the running player. No file I/O happens in
+ * the players until then: they create the flag once (pspurp_controls_watch, at start) and call
+ * pspurp_controls_changed() from their input code — a clock read per call, one sceKernelPollEventFlag at most once a
+ * second — and reload (pspurp_controls_load + their own re-apply) when it returns 1.
+ * Test builds (-DPCTL_RELOAD_SELFTEST, for PPSSPP where the menu plugin can't run): about 8 s after watch(), if
+ * <game_dir>/controls.cfg.next exists, changed() writes it over controls.cfg and signals itself, like the menu. */
+#define PCTL_FLAG_NAME "PSPURP_CTL"
+int pspurp_controls_watch(const char *game_dir);
+int pspurp_controls_changed(void);
+int pspurp_controls_signal(void);    /* returns how many players' flags were set */
+/* controls.cfg text for c (section NULL) or a presets.cfg "[section]" block. Returns the length, -1 if too long. */
+int pspurp_controls_format(const pspurp_controls *c, const char *section, char *out, int len);
+/* Writes len bytes of text to path safely (see above); returns 0 or a negative error. */
+int pspurp_controls_write_file(const char *path, const char *text, int len);
+
 /* small no-libc helpers (also handy for callers) */
 int pctl_streq(const char *a, const char *b);
 int pctl_strieq(const char *a, const char *b);

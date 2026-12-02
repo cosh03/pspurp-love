@@ -4,6 +4,8 @@
 
 #ifdef __PSP__
 #include <pspiofilemgr.h>
+#include <pspthreadman.h>
+#include <psputils.h>
 #else
 #include <stdio.h>
 #endif
@@ -176,7 +178,11 @@ int pspurp_controls_load(pspurp_controls *c, const char *game_dir, const char *e
         pos = append(path, 0, sizeof path, game_dir);
         if (pos > 0 && path[pos - 1] != '/') pos = append(path, pos, sizeof path, "/");
         append(path, pos, sizeof path, "controls.cfg");
-        if (read_text(path) >= 0 && pspurp_controls_parse(c, filebuf, 0) > 0) {
+        if (read_text(path) < 0) {   /* a write cut off between remove and rename leaves only the .new file */
+            append(path, pos, sizeof path, "controls.cfg.new");
+            if (read_text(path) < 0) filebuf[0] = 0;
+        }
+        if (filebuf[0] && pspurp_controls_parse(c, filebuf, 0) > 0) {
             c->source = PCTL_SRC_GAME;
             if (!c->engine[0] && engine) pctl_copy(c->engine, engine, sizeof c->engine);
             for (i = 0; i < PCTL_N; i++) if (!c->act[i][0]) missing = 1;
@@ -363,3 +369,136 @@ const char *pspurp_controls_system(const char *engine, int i) {
         if (engine_in(sys_lines[k][0], engine) && i-- == 0) return sys_lines[k][1];
     return 0;
 }
+
+/* ------------------------------------------------------------------ stage 3: writing, live apply */
+static int put_line(char *out, int pos, int len, const char *k1, const char *k2, const char *v) {
+    if (!v || !v[0]) return pos;
+    pos = append(out, pos, len, k1);
+    if (k2) pos = append(out, pos, len, k2);
+    pos = append(out, pos, len, " = ");
+    pos = append(out, pos, len, v);
+    return append(out, pos, len, "\n");
+}
+
+int pspurp_controls_format(const pspurp_controls *c, const char *section, char *out, int len) {
+    int pos = 0, i;
+    if (len < 2) return -1;
+    out[0] = 0;
+    if (section) {
+        pos = append(out, pos, len, "[");
+        pos = append(out, pos, len, section);
+        pos = append(out, pos, len, "]\n");
+    } else pos = append(out, pos, len, "version = 1\n");
+    pos = put_line(out, pos, len, "engine", 0, c->engine);
+    if (!section) pos = put_line(out, pos, len, "preset", 0, c->preset);
+    pos = put_line(out, pos, len, "name", 0, c->name);
+    pos = put_line(out, pos, len, "stick", 0, c->stick);
+    pos = put_line(out, pos, len, "mouse", 0, c->mouse);
+    for (i = 0; i < PCTL_N; i++) pos = put_line(out, pos, len, pspurp_ctl_names[i], 0, c->act[i]);
+    for (i = 0; i < PCTL_N; i++) pos = put_line(out, pos, len, "mouse.", pspurp_ctl_names[i], c->mouse_act[i]);
+    return pos >= len - 1 ? -1 : pos;
+}
+
+int pspurp_controls_write_file(const char *path, const char *text, int len) {
+    char tmp[260];
+    int pos = append(tmp, 0, sizeof tmp, path), n;
+    if (append(tmp, pos, sizeof tmp, ".new") >= (int)sizeof tmp - 1) return -1;
+#ifdef __PSP__
+    {
+        SceUID fd = sceIoOpen(tmp, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+        if (fd < 0) return fd;
+        n = sceIoWrite(fd, text, len);
+        sceIoClose(fd);
+        if (n != len) { sceIoRemove(tmp); return -2; }
+        sceIoRemove(path);                  /* FAT: rename does not replace an existing file */
+        n = sceIoRename(tmp, path);
+        return n < 0 ? n : 0;
+    }
+#else
+    {
+        FILE *f = fopen(tmp, "wb");
+        if (!f) return -1;
+        n = (int)fwrite(text, 1, (size_t)len, f);
+        fclose(f);
+        if (n != len) { remove(tmp); return -2; }
+        remove(path);
+        return rename(tmp, path) == 0 ? 0 : -3;
+    }
+#endif
+}
+
+#ifdef __PSP__
+static SceUID ctl_flag = -1;
+static unsigned ctl_next;            /* sceKernelGetSystemTimeLow (us) of the next poll */
+#ifdef PCTL_RELOAD_SELFTEST
+static char st_dir[200];
+static unsigned st_at;
+static int st_done;
+static void selftest_step(unsigned t) {
+    char a[256], b[256];
+    int pos;
+    SceUID fd;
+    int n;
+    if (st_done || !st_dir[0] || (int)(t - st_at) < 0) return;
+    st_done = 1;
+    pos = append(a, 0, sizeof a, st_dir);
+    if (pos > 0 && a[pos - 1] != '/') pos = append(a, pos, sizeof a, "/");
+    append(a, pos, sizeof a, "controls.cfg.next");
+    pctl_copy(b, a, sizeof b);
+    b[pos + 12] = 0;                     /* ".../controls.cfg" */
+    fd = sceIoOpen(a, PSP_O_RDONLY, 0);
+    if (fd < 0) return;
+    n = sceIoRead(fd, filebuf, PCTL_FILE_MAX - 1);
+    sceIoClose(fd);
+    if (n <= 0) return;
+    pspurp_controls_write_file(b, filebuf, n);
+    pspurp_controls_signal();
+}
+#endif
+
+int pspurp_controls_watch(const char *game_dir) {
+    if (ctl_flag < 0) ctl_flag = sceKernelCreateEventFlag(PCTL_FLAG_NAME, 0, 0, 0);
+    ctl_next = sceKernelGetSystemTimeLow() + 1000000;
+#ifdef PCTL_RELOAD_SELFTEST
+    pctl_copy(st_dir, game_dir, sizeof st_dir);
+    st_at = sceKernelGetSystemTimeLow() + 8000000;
+#else
+    (void)game_dir;
+#endif
+    return ctl_flag >= 0;
+}
+
+int pspurp_controls_changed(void) {
+    unsigned t;
+    u32 bits = 0;
+    if (ctl_flag < 0) return 0;
+    t = sceKernelGetSystemTimeLow();
+    if ((int)(t - ctl_next) < 0) return 0;
+    ctl_next = t + 1000000;
+#ifdef PCTL_RELOAD_SELFTEST
+    selftest_step(t);
+#endif
+    if (sceKernelPollEventFlag(ctl_flag, 1, PSP_EVENT_WAITOR | PSP_EVENT_WAITCLEAR, &bits) < 0) return 0;
+    return (bits & 1) != 0;
+}
+
+int pspurp_controls_signal(void) {
+    static SceUID ids[64];               /* static: the menu runs on a small kernel stack */
+    static SceKernelEventFlagInfo info;
+    int n = 0, i, hit = 0;
+    if (sceKernelGetThreadmanIdList(SCE_KERNEL_TMID_EventFlag, ids, 64, &n) < 0) return 0;
+    if (n > 64) n = 64;
+    for (i = 0; i < n; i++) {
+        info.size = sizeof info;
+        if (sceKernelReferEventFlagStatus(ids[i], &info) >= 0 && pctl_streq(info.name, PCTL_FLAG_NAME)) {
+            sceKernelSetEventFlag(ids[i], 1);
+            hit++;
+        }
+    }
+    return hit;
+}
+#else   /* host tests: nothing to watch */
+int pspurp_controls_watch(const char *game_dir) { (void)game_dir; return 0; }
+int pspurp_controls_changed(void) { return 0; }
+int pspurp_controls_signal(void) { return 0; }
+#endif
