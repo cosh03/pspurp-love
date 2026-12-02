@@ -1,0 +1,165 @@
+/* lastrun.log writer, see lastrun.h. Same file in lovewrap-psp, fake08-psp, bitsy-psp, tic80-psp and EasyRPG Player
+ * (lastrun.cpp). Every line is appended with its own sceIoOpen/Write/Close: no FILE (no heap), no handle kept open.
+ * A handle held open across other handles' appends must never be closed: closing it wrote its stale size back
+ * to the directory entry on hardware and cut the file (Disposable's log kept only the last 2 lines). */
+#include <pspkernel.h>
+#include <pspiofilemgr.h>
+#include <stdio.h>
+#include <stdarg.h>
+#include <string.h>
+#include <time.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <malloc.h>
+#include "lastrun.h"
+
+static char lr_path[300];
+static long lr_size;
+static int lr_on, lr_done, lr_err;
+static unsigned long long lr_t0;
+static char lr_buf[2600];
+
+unsigned lr_tenths(void) {
+	if (!lr_on) return 0;
+	return (unsigned)((sceKernelGetSystemTimeWide() - lr_t0) / 100000ULL);
+}
+
+static void lr_write(const char *s, int n) {
+	if (!lr_on || n <= 0) return;
+	SceUID fd = sceIoOpen(lr_path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_APPEND, 0777);
+	if (fd >= 0) {
+		sceIoLseek32(fd, 0, PSP_SEEK_END);
+		sceIoWrite(fd, s, n);
+		sceIoClose(fd);
+	}
+	lr_size += n;
+}
+
+void lr_line(const char *key, const char *value) {
+	if (!lr_on) return;
+	if (!strcmp(key, "error")) lr_err = 1;
+	int n = snprintf(lr_buf, sizeof lr_buf, "%s=", key);
+	const char *v = value ? value : "";
+	int budget = 2048;
+	for (; *v && n < (int)sizeof lr_buf - 8 && budget > 0; v++, budget--) {
+		if (*v == '\r') continue;
+		if (*v == '\n') {
+			if (!v[1]) break;
+			lr_buf[n++] = '\n'; lr_buf[n++] = ' '; lr_buf[n++] = ' ';
+		} else lr_buf[n++] = *v;
+	}
+	if (*v && budget <= 0) { memcpy(lr_buf + n, " ...", 4); n += 4; }
+	lr_buf[n++] = '\n';
+	lr_write(lr_buf, n);
+}
+
+void lr_printf(const char *key, const char *fmt, ...) {
+	static char tmp[1024];
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(tmp, sizeof tmp, fmt, ap);
+	va_end(ap);
+	lr_line(key, tmp);
+}
+
+void lr_start(const char *path, const char *player, const char *version, const char *game, const char *game_dir,
+              const char *ret) {
+	/* sceIo needs a full path (libc keeps its own cwd): a relative path is made absolute here */
+	if (!strchr(path, ':')) {
+		char cwd[240];
+		if (!getcwd(cwd, sizeof cwd)) cwd[0] = 0;
+		size_t c = strlen(cwd);
+		snprintf(lr_path, sizeof lr_path, "%s%s%s", cwd, c && cwd[c - 1] != '/' ? "/" : "", path);
+	} else snprintf(lr_path, sizeof lr_path, "%s", path);
+	lr_t0 = sceKernelGetSystemTimeWide();
+	SceUID fd = sceIoOpen(lr_path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+	if (fd < 0) return;
+	sceIoClose(fd);
+	lr_on = 1; lr_size = 0; lr_done = 0;
+	lr_line("lastrun", "1");
+	lr_line("player", player);
+	lr_line("version", version);
+	lr_line("build", __DATE__ " " __TIME__);
+	lr_line("game", game);
+	lr_line("game_dir", game_dir);
+	lr_line("return", ret && *ret ? ret : "none");
+	time_t t = time(NULL);
+	struct tm tm;
+	gmtime_r(&t, &tm);
+	lr_printf("start", "%04d-%02d-%02d %02d:%02d:%02d", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour,
+	          tm.tm_min, tm.tm_sec);
+}
+
+void lr_milestone(const char *name) {
+	unsigned t = lr_tenths();
+	lr_printf("milestone", "%s t=%u.%u", name, t / 10, t % 10);
+}
+
+/* lovewrap-psp only: the stats line formatted for a writer thread (the caller appends it to lr_file()), so a game
+ * frame never waits for the Memory Stick (an append took ~110 ms on a PSP: every 30 s window's worst frame). Returns
+ * the length, 0 when the log is off or full. */
+int lr_stats_format(char *out, int cap, const char *pairs) {
+	if (!lr_on || lr_size > 16 * 1024 || cap < 32) return 0;
+	unsigned t = lr_tenths();
+	int n = snprintf(out, cap - 1, "stats=t=%u.%u %s", t / 10, t % 10, pairs);
+	if (n < 0) return 0;
+	if (n > cap - 2) n = cap - 2;
+	out[n++] = '\n';
+	lr_size += n;
+	return n;
+}
+const char *lr_file(void) { return lr_path; }
+void lr_stats(const char *pairs) {
+	if (lr_size > 16 * 1024) return;   /* profile=1 lines are ~400 bytes */
+	unsigned t = lr_tenths();
+	lr_printf("stats", "t=%u.%u %s", t / 10, t % 10, pairs);
+}
+
+int lr_exited(void) { return lr_done; }
+int lr_has_error(void) { return lr_err; }
+
+void lr_exit(const char *reason) {
+	if (!lr_on || lr_done) return;
+	lr_done = 1;
+	unsigned t = lr_tenths();
+	lr_printf("exit", "%s t=%u.%u", reason, t / 10, t % 10);
+}
+
+/* HOME -> "Quit game? Yes", from the exit callback (its own thread): exit=home + leave=xmb in one write from a
+ * stack buffer, then sceKernelExitGame like every PSP game. Never chain-loads the launcher (the system stays in
+ * its exiting state after a HOME quit; a chain-loaded launcher would hang on "Please wait" at the next HOME). */
+void lr_home_exit_game(void) {
+	if (lr_on && !lr_done) {
+		lr_done = 1;
+		char b[64];
+		unsigned t = lr_tenths();
+		int n = snprintf(b, sizeof b, "exit=home t=%u.%u\nleave=xmb\n", t / 10, t % 10);
+		lr_write(b, n);
+	}
+	sceKernelExitGame();
+	for (;;) sceKernelSleepThread();
+}
+
+void lr_leave(const char *target) {
+	if (target && *target) lr_printf("leave", "launcher %s", target);
+	else lr_line("leave", "xmb");
+}
+
+/* The libc heap is one partition block (PSP_HEAP_SIZE_KB(-n): all but n KB of the user memory at the first malloc;
+ * about 23 MB on a PSP-1000, about 51 MB on a 2000/3000/Street with MEMSIZE=1). Its unused room is measured by
+ * moving the break up and straight back (no memory is touched); call before any other thread runs. */
+static unsigned lr_heap_kb;
+unsigned lr_measure_heap_kb(void) {
+	free(malloc(16));                         /* make sure the heap block exists */
+	unsigned lo = 0, hi = 128u << 20;
+	while (hi - lo > 4096) {
+		unsigned mid = ((lo + hi) / 2) & ~15u;
+		void *r = sbrk((ptrdiff_t)mid);
+		if (r == (void *)-1) hi = mid;
+		else { sbrk(-(ptrdiff_t)mid); lo = mid; }
+	}
+	struct mallinfo mi = mallinfo();
+	lr_heap_kb = (unsigned)((lo + (unsigned)mi.arena) / 1024);
+	return lr_heap_kb;
+}
+unsigned lr_heap_kb_value(void) { return lr_heap_kb; }

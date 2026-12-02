@@ -1,0 +1,813 @@
+diff -ruN lua-5.1.5/src/lgc.c lua-5.1.5-psp/src/lgc.c
+--- lua-5.1.5/src/lgc.c	2026-11-30 09:35:24.791029082 +0200
++++ lua-5.1.5-psp/src/lgc.c	2026-11-30 09:35:24.796170926 +0200
+@@ -607,7 +607,7 @@
+ }
+ 
+ 
+-void luaC_step (lua_State *L) {
++static void luaC_step_ (lua_State *L) {
+   global_State *g = G(L);
+   l_mem lim = (GCSTEPSIZE/100) * g->gcstepmul;
+   if (lim == 0)
+@@ -632,7 +632,7 @@
+ }
+ 
+ 
+-void luaC_fullgc (lua_State *L) {
++static void luaC_fullgc_ (lua_State *L) {
+   global_State *g = G(L);
+   if (g->gcstate <= GCSpropagate) {
+     /* reset sweep marks to sweep all elements (returning them to white) */
+@@ -658,6 +658,21 @@
+ }
+ 
+ 
++/* PSP: time spent collecting, for the engine's frame profiler (native.prof_stats gc=) */
++extern unsigned int sceKernelGetSystemTimeLow(void);
++extern unsigned psp_gc_us;
++void luaC_step (lua_State *L) {
++  unsigned int t0 = sceKernelGetSystemTimeLow();
++  luaC_step_(L);
++  psp_gc_us += sceKernelGetSystemTimeLow() - t0;
++}
++void luaC_fullgc (lua_State *L) {
++  unsigned int t0 = sceKernelGetSystemTimeLow();
++  luaC_fullgc_(L);
++  psp_gc_us += sceKernelGetSystemTimeLow() - t0;
++}
++
++
+ void luaC_barrierf (lua_State *L, GCObject *o, GCObject *v) {
+   global_State *g = G(L);
+   lua_assert(isblack(o) && iswhite(v) && !isdead(g, v) && !isdead(g, o));
+diff -ruN lua-5.1.5/src/llex.c lua-5.1.5-psp/src/llex.c
+--- lua-5.1.5/src/llex.c	2026-11-30 09:35:24.790937149 +0200
++++ lua-5.1.5-psp/src/llex.c	2026-11-30 09:35:24.796406189 +0200
+@@ -39,7 +39,7 @@
+     "end", "false", "for", "function", "if",
+     "in", "local", "nil", "not", "or", "repeat",
+     "return", "then", "true", "until", "while",
+-    "..", "...", "==", ">=", "<=", "~=",
++    "..", "...", "==", ">=", "<=", "~=", "::",
+     "<number>", "<name>", "<string>", "<eof>",
+     NULL
+ };
+@@ -200,6 +200,15 @@
+     check_next(ls, "+-");  /* optional exponent sign */
+   while (isalnum(ls->current) || ls->current == '_')
+     save_and_next(ls);
++  {  /* PSP/LuaJIT: 64-bit integer literals (12LL, 0xFFULL) read as plain numbers */
++    size_t n = luaZ_bufflen(ls->buff);
++    char *b = luaZ_buffer(ls->buff);
++    if (n > 2 && (b[n-1] == 'L' || b[n-1] == 'l') && (b[n-2] == 'L' || b[n-2] == 'l')) {
++      size_t k = 2;
++      if (n > 3 && (b[n-3] == 'U' || b[n-3] == 'u')) k = 3;
++      ls->buff->n -= k;
++    }
++  }
+   save(ls, '\0');
+   buffreplace(ls, '.', ls->decpoint);  /* follow locale for decimal point */
+   if (!luaO_str2d(luaZ_buffer(ls->buff), &seminfo->r))  /* format error? */
+@@ -297,6 +306,43 @@
+           case 'r': c = '\r'; break;
+           case 't': c = '\t'; break;
+           case 'v': c = '\v'; break;
++          case 'x': {  /* PSP/LuaJIT: \xXX */
++            int i;
++            c = 0;
++            for (i = 0; i < 2; i++) {
++              next(ls);
++              if (!isxdigit(ls->current))
++                luaX_lexerror(ls, "hexadecimal digit expected", TK_STRING);
++              c = c * 16 + (isdigit(ls->current) ? ls->current - '0' : (tolower(ls->current) - 'a' + 10));
++            }
++            break;   /* saved below; next() skips the last digit */
++          }
++          case 'z': {  /* PSP/LuaJIT: \z skips the following white space, new lines included */
++            next(ls);
++            while (isspace(ls->current)) {
++              if (ls->current == '\n' || ls->current == '\r') inclinenumber(ls);
++              else next(ls);
++            }
++            continue;
++          }
++          case 'u': {  /* PSP/LuaJIT: \u{XXX} as UTF-8 */
++            unsigned long u = 0;
++            next(ls);
++            if (ls->current != '{') luaX_lexerror(ls, "missing '{' in \\u{xxxx}", TK_STRING);
++            next(ls);
++            while (isxdigit(ls->current)) {
++              u = u * 16 + (isdigit(ls->current) ? ls->current - '0' : (tolower(ls->current) - 'a' + 10));
++              if (u > 0x7FFFFFFFul) luaX_lexerror(ls, "UTF-8 value too large", TK_STRING);
++              next(ls);
++            }
++            if (ls->current != '}') luaX_lexerror(ls, "missing '}' in \\u{xxxx}", TK_STRING);
++            next(ls);
++            if (u < 0x80) save(ls, (int)u);
++            else if (u < 0x800) { save(ls, 0xC0 | (int)(u >> 6)); save(ls, 0x80 | (int)(u & 0x3F)); }
++            else if (u < 0x10000) { save(ls, 0xE0 | (int)(u >> 12)); save(ls, 0x80 | (int)((u >> 6) & 0x3F)); save(ls, 0x80 | (int)(u & 0x3F)); }
++            else { save(ls, 0xF0 | (int)(u >> 18)); save(ls, 0x80 | (int)((u >> 12) & 0x3F)); save(ls, 0x80 | (int)((u >> 6) & 0x3F)); save(ls, 0x80 | (int)(u & 0x3F)); }
++            continue;
++          }
+           case '\n':  /* go through */
+           case '\r': save(ls, '\n'); inclinenumber(ls); continue;
+           case EOZ: continue;  /* will raise an error next loop */
+@@ -388,6 +434,11 @@
+         if (ls->current != '=') return '~';
+         else { next(ls); return TK_NE; }
+       }
++      case ':': {  /* PSP/LuaJIT: '::' starts and ends a goto label */
++        next(ls);
++        if (ls->current != ':') return ':';
++        else { next(ls); return TK_DBCOLON; }
++      }
+       case '"':
+       case '\'': {
+         read_string(ls, ls->current, seminfo);
+diff -ruN lua-5.1.5/src/llex.h lua-5.1.5-psp/src/llex.h
+--- lua-5.1.5/src/llex.h	2026-11-30 09:35:24.790813135 +0200
++++ lua-5.1.5-psp/src/llex.h	2026-11-30 09:35:24.796112516 +0200
+@@ -28,7 +28,7 @@
+   TK_IF, TK_IN, TK_LOCAL, TK_NIL, TK_NOT, TK_OR, TK_REPEAT,
+   TK_RETURN, TK_THEN, TK_TRUE, TK_UNTIL, TK_WHILE,
+   /* other terminal symbols */
+-  TK_CONCAT, TK_DOTS, TK_EQ, TK_GE, TK_LE, TK_NE, TK_NUMBER,
++  TK_CONCAT, TK_DOTS, TK_EQ, TK_GE, TK_LE, TK_NE, TK_DBCOLON, TK_NUMBER,
+   TK_NAME, TK_STRING, TK_EOS
+ };
+ 
+diff -ruN lua-5.1.5/src/lmathlib.c lua-5.1.5-psp/src/lmathlib.c
+--- lua-5.1.5/src/lmathlib.c	2026-11-30 09:35:24.790690374 +0200
++++ lua-5.1.5-psp/src/lmathlib.c	2026-11-30 09:35:24.796023639 +0200
+@@ -17,6 +17,31 @@
+ #include "lualib.h"
+ 
+ 
++#ifdef PSP_LUA_FLOAT
++/* Lua numbers are float: use the single-precision libm (hardware FPU) instead of
++   the double versions, which run in software on the Allegrex. */
++#include <pspmath.h>
++#define sin vfpu_sinf
++#define sinh sinhf
++#define cos vfpu_cosf
++#define cosh coshf
++#define tan tanf
++#define tanh tanhf
++#define asin asinf
++#define acos acosf
++#define atan atanf
++#define atan2 atan2f
++#define floor floorf
++#define ceil ceilf
++#define fmod fmodf
++#define sqrt sqrtf
++#define pow powf
++#define log logf
++#define log10 log10f
++#define exp expf
++#define fabs fabsf
++#endif
++
+ #undef PI
+ #define PI (3.14159265358979323846)
+ #define RADIANS_PER_DEGREE (PI/180.0)
+diff -ruN lua-5.1.5/src/lparser.c lua-5.1.5-psp/src/lparser.c
+--- lua-5.1.5/src/lparser.c	2026-11-30 09:35:24.790570378 +0200
++++ lua-5.1.5-psp/src/lparser.c	2026-11-30 09:35:24.795873105 +0200
+@@ -43,6 +43,7 @@
+   lu_byte nactvar;  /* # active locals outside the breakable structure */
+   lu_byte upval;  /* true if some variable in the block is an upvalue */
+   lu_byte isbreakable;  /* true if `block' is a loop */
++  short firstlabel, firstgoto;  /* PSP: labels / pending gotos made inside this block start here */
+ } BlockCnt;
+ 
+ 
+@@ -288,6 +289,8 @@
+   bl->nactvar = fs->nactvar;
+   bl->upval = 0;
+   bl->previous = fs->bl;
++  bl->firstlabel = fs->nlabel;
++  bl->firstgoto = fs->ngoto;
+   fs->bl = bl;
+   lua_assert(fs->freereg == fs->nactvar);
+ }
+@@ -296,6 +299,7 @@
+ static void leaveblock (FuncState *fs) {
+   BlockCnt *bl = fs->bl;
+   fs->bl = bl->previous;
++  fs->nlabel = bl->firstlabel;  /* its labels go out of sight; its pending gotos stay pending */
+   removevars(fs->ls, bl->nactvar);
+   if (bl->upval)
+     luaK_codeABC(fs, OP_CLOSE, bl->nactvar, 0, 0);
+@@ -342,6 +346,7 @@
+   fs->nlocvars = 0;
+   fs->nactvar = 0;
+   fs->bl = NULL;
++  fs->nlabel = fs->ngoto = 0;
+   f->source = ls->source;
+   f->maxstacksize = 2;  /* registers 0/1 are always valid */
+   fs->h = luaH_new(L, 0, 0);
+@@ -357,6 +362,10 @@
+   lua_State *L = ls->L;
+   FuncState *fs = ls->fs;
+   Proto *f = fs->f;
++  if (fs->ngoto > 0) {
++    ls->linenumber = fs->pgoto[0].line;
++    luaX_syntaxerror(ls, luaO_pushfstring(L, "no visible label " LUA_QS " for goto", getstr(fs->pgoto[0].name)));
++  }
+   removevars(ls, 0);
+   luaK_ret(fs, 0, 0);  /* final return */
+   luaM_reallocvector(L, f->code, f->sizecode, fs->pc, Instruction);
+@@ -1268,6 +1277,61 @@
+ }
+ 
+ 
++/* PSP/LuaJIT: `goto name' and `::name::' (Lua 5.2 / LuaJIT syntax; many LÖVE games use them for `continue').
++   A goto is OP_CLOSE + OP_JMP: the CLOSE's A is set to the label's level when the label is known, so leaving a block
++   whose locals are upvalues closes them (a forward goto that leaves no such block closes nothing). */
++static void gotostat (LexState *ls, int line) {
++  FuncState *fs = ls->fs;
++  TString *name;
++  int i;
++  luaX_next(ls);  /* skip `goto' */
++  name = str_checkname(ls);
++  for (i = fs->nlabel - 1; i >= 0; i--) {
++    if (fs->label[i].name == name) {  /* backward jump to a visible label */
++      luaK_codeABC(fs, OP_CLOSE, fs->label[i].nactvar, 0, 0);
++      luaK_patchlist(fs, luaK_jump(fs), fs->label[i].pc);
++      return;
++    }
++  }
++  if (fs->ngoto >= LUAI_MAXGOTO) errorlimit(fs, LUAI_MAXGOTO, "pending gotos");
++  i = fs->ngoto++;
++  fs->pgoto[i].name = name;
++  fs->pgoto[i].line = line;
++  fs->pgoto[i].nactvar = fs->nactvar;
++  fs->pgoto[i].closepc = luaK_codeABC(fs, OP_CLOSE, fs->nactvar, 0, 0);
++  fs->pgoto[i].jmp = luaK_jump(fs);
++}
++
++
++static void labelstat (LexState *ls) {
++  FuncState *fs = ls->fs;
++  TString *name;
++  int i, first = fs->bl ? fs->bl->firstlabel : 0, firstg = fs->bl ? fs->bl->firstgoto : 0, pc;
++  luaX_next(ls);  /* skip `::' */
++  name = str_checkname(ls);
++  checknext(ls, TK_DBCOLON);
++  for (i = first; i < fs->nlabel; i++)
++    if (fs->label[i].name == name)
++      luaX_syntaxerror(ls, luaO_pushfstring(ls->L, "label " LUA_QS " already defined", getstr(name)));
++  if (fs->nlabel >= LUAI_MAXGOTO) errorlimit(fs, LUAI_MAXGOTO, "labels");
++  pc = luaK_getlabel(fs);
++  i = fs->nlabel++;
++  fs->label[i].name = name;
++  fs->label[i].pc = pc;
++  fs->label[i].nactvar = fs->nactvar;
++  for (i = firstg; i < fs->ngoto; ) {  /* pending gotos of this block (or of blocks inside it) to this label */
++    if (fs->pgoto[i].name == name) {
++      if (fs->nactvar < fs->pgoto[i].nactvar)
++        SETARG_A(fs->f->code[fs->pgoto[i].closepc], fs->nactvar);
++      luaK_patchtohere(fs, fs->pgoto[i].jmp);
++      fs->pgoto[i] = fs->pgoto[--fs->ngoto];
++      /* keep order irrelevant: firstg only bounds the range, entries above it all belong to this block */
++    }
++    else i++;
++  }
++}
++
++
+ static int statement (LexState *ls) {
+   int line = ls->linenumber;  /* may be needed for error messages */
+   switch (ls->t.token) {
+@@ -1312,7 +1376,19 @@
+     case TK_BREAK: {  /* stat -> breakstat */
+       luaX_next(ls);  /* skip BREAK */
+       breakstat(ls);
+-      return 1;  /* must be last statement */
++      return 0;  /* PSP/LuaJIT: like Lua 5.2, statements may follow (they are dead code) */
++    }
++    case TK_DBCOLON: {  /* stat -> label */
++      labelstat(ls);
++      return 0;
++    }
++    case TK_NAME: {
++      if (strcmp(getstr(ls->t.seminfo.ts), "goto") == 0) {
++        luaX_lookahead(ls);
++        if (ls->lookahead.token == TK_NAME) { gotostat(ls, line); return 0; }
++      }
++      exprstat(ls);
++      return 0;
+     }
+     default: {
+       exprstat(ls);
+diff -ruN lua-5.1.5/src/lparser.h lua-5.1.5-psp/src/lparser.h
+--- lua-5.1.5/src/lparser.h	2026-11-30 09:35:24.790162500 +0200
++++ lua-5.1.5-psp/src/lparser.h	2026-11-30 09:35:24.795764070 +0200
+@@ -55,6 +55,8 @@
+ 
+ 
+ /* state needed to generate code for a given function */
++#define LUAI_MAXGOTO 64
++
+ typedef struct FuncState {
+   Proto *f;  /* current function header */
+   Table *h;  /* table to find (and reuse) elements in `k' */
+@@ -72,6 +74,10 @@
+   lu_byte nactvar;  /* number of active local variables */
+   upvaldesc upvalues[LUAI_MAXUPVALUES];  /* upvalues */
+   unsigned short actvar[LUAI_MAXVARS];  /* declared-variable stack */
++  /* PSP/LuaJIT: goto + labels (Lua 5.2 syntax). Visible labels and pending (forward) gotos of this function */
++  struct { TString *name; int pc; lu_byte nactvar; } label[LUAI_MAXGOTO];
++  struct { TString *name; int closepc; int jmp; int line; lu_byte nactvar; } pgoto[LUAI_MAXGOTO];
++  short nlabel, ngoto;
+ } FuncState;
+ 
+ 
+diff -ruN lua-5.1.5/src/luaconf.h lua-5.1.5-psp/src/luaconf.h
+--- lua-5.1.5/src/luaconf.h	2026-11-30 09:35:24.789731017 +0200
++++ lua-5.1.5-psp/src/luaconf.h	2026-11-30 09:35:24.795355190 +0200
+@@ -348,7 +348,7 @@
+ ** CHANGE it to 2 if you want the old behaviour, or undefine it to turn
+ ** off the advisory error when nesting [[...]].
+ */
+-#define LUA_COMPAT_LSTR		1
++#define LUA_COMPAT_LSTR		0   /* like LuaJIT: no error for "[[" inside a long string */
+ 
+ /*
+ @@ LUA_COMPAT_GFIND controls compatibility with old 'string.gfind' name.
+@@ -502,7 +502,11 @@
+ */
+ 
+ #define LUA_NUMBER_DOUBLE
++#ifdef PSP_LUA_FLOAT
++#define LUA_NUMBER	float   /* PSP FPU is single precision; doubles are emulated in software */
++#else
+ #define LUA_NUMBER	double
++#endif
+ 
+ /*
+ @@ LUAI_UACNUMBER is the result of an 'usual argument conversion'
+@@ -518,11 +522,20 @@
+ @@ LUAI_MAXNUMBER2STR is maximum size of previous conversion.
+ @@ lua_str2number converts a string to a number.
+ */
++#ifdef PSP_LUA_FLOAT
++#define LUA_NUMBER_SCAN		"%f"
++#define LUA_NUMBER_FMT		"%.7g"
++#else
+ #define LUA_NUMBER_SCAN		"%lf"
+ #define LUA_NUMBER_FMT		"%.14g"
++#endif
+ #define lua_number2str(s,n)	sprintf((s), LUA_NUMBER_FMT, (n))
+ #define LUAI_MAXNUMBER2STR	32 /* 16 digits, sign, point, and \0 */
++#ifdef PSP_LUA_FLOAT
++#define lua_str2number(s,p)	((float)strtod((s), (p)))
++#else
+ #define lua_str2number(s,p)	strtod((s), (p))
++#endif
+ 
+ 
+ /*
+@@ -534,8 +547,13 @@
+ #define luai_numsub(a,b)	((a)-(b))
+ #define luai_nummul(a,b)	((a)*(b))
+ #define luai_numdiv(a,b)	((a)/(b))
++#ifdef PSP_LUA_FLOAT
++#define luai_nummod(a,b)	((a) - floorf((a)/(b))*(b))
++#define luai_numpow(a,b)	(powf(a,b))
++#else
+ #define luai_nummod(a,b)	((a) - floor((a)/(b))*(b))
+ #define luai_numpow(a,b)	(pow(a,b))
++#endif
+ #define luai_numunm(a)		(-(a))
+ #define luai_numeq(a,b)		((a)==(b))
+ #define luai_numlt(a,b)		((a)<(b))
+diff -ruN lua-5.1.5/src/lvm.c lua-5.1.5-psp/src/lvm.c
+--- lua-5.1.5/src/lvm.c	2026-11-30 09:35:24.790895991 +0200
++++ lua-5.1.5-psp/src/lvm.c	2026-11-30 09:35:24.794858845 +0200
+@@ -374,11 +374,58 @@
+ 
+ 
+ 
++#if defined(__GNUC__) && !defined(LUA_NO_THREADED)
++#define NEXT { i = *pc++; if (L->hookmask) { pc--; goto top; } ra = RA(i); goto *disptab[GET_OPCODE(i)]; }
++#else
++#define NEXT continue
++#endif
+ void luaV_execute (lua_State *L, int nexeccalls) {
++  static const void *const disptab[NUM_OPCODES] = {
++    &&L_OP_MOVE,
++    &&L_OP_LOADK,
++    &&L_OP_LOADBOOL,
++    &&L_OP_LOADNIL,
++    &&L_OP_GETUPVAL,
++    &&L_OP_GETGLOBAL,
++    &&L_OP_GETTABLE,
++    &&L_OP_SETGLOBAL,
++    &&L_OP_SETUPVAL,
++    &&L_OP_SETTABLE,
++    &&L_OP_NEWTABLE,
++    &&L_OP_SELF,
++    &&L_OP_ADD,
++    &&L_OP_SUB,
++    &&L_OP_MUL,
++    &&L_OP_DIV,
++    &&L_OP_MOD,
++    &&L_OP_POW,
++    &&L_OP_UNM,
++    &&L_OP_NOT,
++    &&L_OP_LEN,
++    &&L_OP_CONCAT,
++    &&L_OP_JMP,
++    &&L_OP_EQ,
++    &&L_OP_LT,
++    &&L_OP_LE,
++    &&L_OP_TEST,
++    &&L_OP_TESTSET,
++    &&L_OP_CALL,
++    &&L_OP_TAILCALL,
++    &&L_OP_RETURN,
++    &&L_OP_FORLOOP,
++    &&L_OP_FORPREP,
++    &&L_OP_TFORLOOP,
++    &&L_OP_SETLIST,
++    &&L_OP_CLOSE,
++    &&L_OP_CLOSURE,
++    &&L_OP_VARARG
++  };
+   LClosure *cl;
+   StkId base;
+   TValue *k;
+   const Instruction *pc;
++  Instruction i;
++  StkId ra;
+  reentry:  /* entry point */
+   lua_assert(isLua(L->ci));
+   pc = L->savedpc;
+@@ -387,8 +434,8 @@
+   k = cl->p->k;
+   /* main loop of interpreter */
+   for (;;) {
+-    const Instruction i = *pc++;
+-    StkId ra;
++   top:
++    i = *pc++;
+     if ((L->hookmask & (LUA_MASKLINE | LUA_MASKCOUNT)) &&
+         (--L->hookcount == 0 || L->hookmask & LUA_MASKLINE)) {
+       traceexec(L, pc);
+@@ -404,98 +451,98 @@
+     lua_assert(base <= L->top && L->top <= L->stack + L->stacksize);
+     lua_assert(L->top == L->ci->top || luaG_checkopenop(i));
+     switch (GET_OPCODE(i)) {
+-      case OP_MOVE: {
++      L_OP_MOVE: case OP_MOVE: {
+         setobjs2s(L, ra, RB(i));
+-        continue;
++        NEXT;
+       }
+-      case OP_LOADK: {
++      L_OP_LOADK: case OP_LOADK: {
+         setobj2s(L, ra, KBx(i));
+-        continue;
++        NEXT;
+       }
+-      case OP_LOADBOOL: {
++      L_OP_LOADBOOL: case OP_LOADBOOL: {
+         setbvalue(ra, GETARG_B(i));
+         if (GETARG_C(i)) pc++;  /* skip next instruction (if C) */
+-        continue;
++        NEXT;
+       }
+-      case OP_LOADNIL: {
++      L_OP_LOADNIL: case OP_LOADNIL: {
+         TValue *rb = RB(i);
+         do {
+           setnilvalue(rb--);
+         } while (rb >= ra);
+-        continue;
++        NEXT;
+       }
+-      case OP_GETUPVAL: {
++      L_OP_GETUPVAL: case OP_GETUPVAL: {
+         int b = GETARG_B(i);
+         setobj2s(L, ra, cl->upvals[b]->v);
+-        continue;
++        NEXT;
+       }
+-      case OP_GETGLOBAL: {
++      L_OP_GETGLOBAL: case OP_GETGLOBAL: {
+         TValue g;
+         TValue *rb = KBx(i);
+         sethvalue(L, &g, cl->env);
+         lua_assert(ttisstring(rb));
+         Protect(luaV_gettable(L, &g, rb, ra));
+-        continue;
++        NEXT;
+       }
+-      case OP_GETTABLE: {
++      L_OP_GETTABLE: case OP_GETTABLE: {
+         Protect(luaV_gettable(L, RB(i), RKC(i), ra));
+-        continue;
++        NEXT;
+       }
+-      case OP_SETGLOBAL: {
++      L_OP_SETGLOBAL: case OP_SETGLOBAL: {
+         TValue g;
+         sethvalue(L, &g, cl->env);
+         lua_assert(ttisstring(KBx(i)));
+         Protect(luaV_settable(L, &g, KBx(i), ra));
+-        continue;
++        NEXT;
+       }
+-      case OP_SETUPVAL: {
++      L_OP_SETUPVAL: case OP_SETUPVAL: {
+         UpVal *uv = cl->upvals[GETARG_B(i)];
+         setobj(L, uv->v, ra);
+         luaC_barrier(L, uv, ra);
+-        continue;
++        NEXT;
+       }
+-      case OP_SETTABLE: {
++      L_OP_SETTABLE: case OP_SETTABLE: {
+         Protect(luaV_settable(L, ra, RKB(i), RKC(i)));
+-        continue;
++        NEXT;
+       }
+-      case OP_NEWTABLE: {
++      L_OP_NEWTABLE: case OP_NEWTABLE: {
+         int b = GETARG_B(i);
+         int c = GETARG_C(i);
+         sethvalue(L, ra, luaH_new(L, luaO_fb2int(b), luaO_fb2int(c)));
+         Protect(luaC_checkGC(L));
+-        continue;
++        NEXT;
+       }
+-      case OP_SELF: {
++      L_OP_SELF: case OP_SELF: {
+         StkId rb = RB(i);
+         setobjs2s(L, ra+1, rb);
+         Protect(luaV_gettable(L, rb, RKC(i), ra));
+-        continue;
++        NEXT;
+       }
+-      case OP_ADD: {
++      L_OP_ADD: case OP_ADD: {
+         arith_op(luai_numadd, TM_ADD);
+-        continue;
++        NEXT;
+       }
+-      case OP_SUB: {
++      L_OP_SUB: case OP_SUB: {
+         arith_op(luai_numsub, TM_SUB);
+-        continue;
++        NEXT;
+       }
+-      case OP_MUL: {
++      L_OP_MUL: case OP_MUL: {
+         arith_op(luai_nummul, TM_MUL);
+-        continue;
++        NEXT;
+       }
+-      case OP_DIV: {
++      L_OP_DIV: case OP_DIV: {
+         arith_op(luai_numdiv, TM_DIV);
+-        continue;
++        NEXT;
+       }
+-      case OP_MOD: {
++      L_OP_MOD: case OP_MOD: {
+         arith_op(luai_nummod, TM_MOD);
+-        continue;
++        NEXT;
+       }
+-      case OP_POW: {
++      L_OP_POW: case OP_POW: {
+         arith_op(luai_numpow, TM_POW);
+-        continue;
++        NEXT;
+       }
+-      case OP_UNM: {
++      L_OP_UNM: case OP_UNM: {
+         TValue *rb = RB(i);
+         if (ttisnumber(rb)) {
+           lua_Number nb = nvalue(rb);
+@@ -504,14 +551,14 @@
+         else {
+           Protect(Arith(L, ra, rb, rb, TM_UNM));
+         }
+-        continue;
++        NEXT;
+       }
+-      case OP_NOT: {
++      L_OP_NOT: case OP_NOT: {
+         int res = l_isfalse(RB(i));  /* next assignment may change this value */
+         setbvalue(ra, res);
+-        continue;
++        NEXT;
+       }
+-      case OP_LEN: {
++      L_OP_LEN: case OP_LEN: {
+         const TValue *rb = RB(i);
+         switch (ttype(rb)) {
+           case LUA_TTABLE: {
+@@ -529,20 +576,20 @@
+             )
+           }
+         }
+-        continue;
++        NEXT;
+       }
+-      case OP_CONCAT: {
++      L_OP_CONCAT: case OP_CONCAT: {
+         int b = GETARG_B(i);
+         int c = GETARG_C(i);
+         Protect(luaV_concat(L, c-b+1, c); luaC_checkGC(L));
+         setobjs2s(L, RA(i), base+b);
+-        continue;
++        NEXT;
+       }
+-      case OP_JMP: {
++      L_OP_JMP: case OP_JMP: {
+         dojump(L, pc, GETARG_sBx(i));
+-        continue;
++        NEXT;
+       }
+-      case OP_EQ: {
++      L_OP_EQ: case OP_EQ: {
+         TValue *rb = RKB(i);
+         TValue *rc = RKC(i);
+         Protect(
+@@ -550,40 +597,40 @@
+             dojump(L, pc, GETARG_sBx(*pc));
+         )
+         pc++;
+-        continue;
++        NEXT;
+       }
+-      case OP_LT: {
++      L_OP_LT: case OP_LT: {
+         Protect(
+           if (luaV_lessthan(L, RKB(i), RKC(i)) == GETARG_A(i))
+             dojump(L, pc, GETARG_sBx(*pc));
+         )
+         pc++;
+-        continue;
++        NEXT;
+       }
+-      case OP_LE: {
++      L_OP_LE: case OP_LE: {
+         Protect(
+           if (lessequal(L, RKB(i), RKC(i)) == GETARG_A(i))
+             dojump(L, pc, GETARG_sBx(*pc));
+         )
+         pc++;
+-        continue;
++        NEXT;
+       }
+-      case OP_TEST: {
++      L_OP_TEST: case OP_TEST: {
+         if (l_isfalse(ra) != GETARG_C(i))
+           dojump(L, pc, GETARG_sBx(*pc));
+         pc++;
+-        continue;
++        NEXT;
+       }
+-      case OP_TESTSET: {
++      L_OP_TESTSET: case OP_TESTSET: {
+         TValue *rb = RB(i);
+         if (l_isfalse(rb) != GETARG_C(i)) {
+           setobjs2s(L, ra, rb);
+           dojump(L, pc, GETARG_sBx(*pc));
+         }
+         pc++;
+-        continue;
++        NEXT;
+       }
+-      case OP_CALL: {
++      L_OP_CALL: case OP_CALL: {
+         int b = GETARG_B(i);
+         int nresults = GETARG_C(i) - 1;
+         if (b != 0) L->top = ra+b;  /* else previous instruction set top */
+@@ -597,14 +644,14 @@
+             /* it was a C function (`precall' called it); adjust results */
+             if (nresults >= 0) L->top = L->ci->top;
+             base = L->base;
+-            continue;
++            NEXT;
+           }
+           default: {
+             return;  /* yield */
+           }
+         }
+       }
+-      case OP_TAILCALL: {
++      L_OP_TAILCALL: case OP_TAILCALL: {
+         int b = GETARG_B(i);
+         if (b != 0) L->top = ra+b;  /* else previous instruction set top */
+         L->savedpc = pc;
+@@ -629,14 +676,14 @@
+           }
+           case PCRC: {  /* it was a C function (`precall' called it) */
+             base = L->base;
+-            continue;
++            NEXT;
+           }
+           default: {
+             return;  /* yield */
+           }
+         }
+       }
+-      case OP_RETURN: {
++      L_OP_RETURN: case OP_RETURN: {
+         int b = GETARG_B(i);
+         if (b != 0) L->top = ra+b-1;
+         if (L->openupval) luaF_close(L, base);
+@@ -651,7 +698,7 @@
+           goto reentry;
+         }
+       }
+-      case OP_FORLOOP: {
++      L_OP_FORLOOP: case OP_FORLOOP: {
+         lua_Number step = nvalue(ra+2);
+         lua_Number idx = luai_numadd(nvalue(ra), step); /* increment index */
+         lua_Number limit = nvalue(ra+1);
+@@ -661,9 +708,9 @@
+           setnvalue(ra, idx);  /* update internal index... */
+           setnvalue(ra+3, idx);  /* ...and external index */
+         }
+-        continue;
++        NEXT;
+       }
+-      case OP_FORPREP: {
++      L_OP_FORPREP: case OP_FORPREP: {
+         const TValue *init = ra;
+         const TValue *plimit = ra+1;
+         const TValue *pstep = ra+2;
+@@ -676,9 +723,9 @@
+           luaG_runerror(L, LUA_QL("for") " step must be a number");
+         setnvalue(ra, luai_numsub(nvalue(ra), nvalue(pstep)));
+         dojump(L, pc, GETARG_sBx(i));
+-        continue;
++        NEXT;
+       }
+-      case OP_TFORLOOP: {
++      L_OP_TFORLOOP: case OP_TFORLOOP: {
+         StkId cb = ra + 3;  /* call base */
+         setobjs2s(L, cb+2, ra+2);
+         setobjs2s(L, cb+1, ra+1);
+@@ -692,9 +739,9 @@
+           dojump(L, pc, GETARG_sBx(*pc));  /* jump back */
+         }
+         pc++;
+-        continue;
++        NEXT;
+       }
+-      case OP_SETLIST: {
++      L_OP_SETLIST: case OP_SETLIST: {
+         int n = GETARG_B(i);
+         int c = GETARG_C(i);
+         int last;
+@@ -714,13 +761,13 @@
+           setobj2t(L, luaH_setnum(L, h, last--), val);
+           luaC_barriert(L, h, val);
+         }
+-        continue;
++        NEXT;
+       }
+-      case OP_CLOSE: {
++      L_OP_CLOSE: case OP_CLOSE: {
+         luaF_close(L, ra);
+-        continue;
++        NEXT;
+       }
+-      case OP_CLOSURE: {
++      L_OP_CLOSURE: case OP_CLOSURE: {
+         Proto *p;
+         Closure *ncl;
+         int nup, j;
+@@ -738,9 +785,9 @@
+         }
+         setclvalue(L, ra, ncl);
+         Protect(luaC_checkGC(L));
+-        continue;
++        NEXT;
+       }
+-      case OP_VARARG: {
++      L_OP_VARARG: case OP_VARARG: {
+         int b = GETARG_B(i) - 1;
+         int j;
+         CallInfo *ci = L->ci;
+@@ -759,9 +806,10 @@
+             setnilvalue(ra + j);
+           }
+         }
+-        continue;
++        NEXT;
+       }
+     }
+   }
+ }
++#undef NEXT
+ 
