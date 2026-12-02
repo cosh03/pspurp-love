@@ -39,8 +39,8 @@ put("default.ttf", "x")
 -- the same staging the packaging command does, minus the EBOOT
 sh("cd '" .. root .. "' && " .. interpreter .. " tools/lovepsp.lua stage '" .. src .. "' '" .. scratch .. "'")
 
-local function child(script)
-    local p = io.popen("cd '" .. scratch .. "' && TESTDIR='" .. root .. "/tests/native_psp' "
+local function child(script, env)
+    local p = io.popen("cd '" .. scratch .. "' && " .. (env or "") .. " TESTDIR='" .. root .. "/tests/native_psp' "
         .. interpreter .. " '" .. root .. "/tests/native_psp/" .. script .. "' 2>&1")
     local out = p:read("*a")
     p:close()
@@ -57,6 +57,16 @@ T.describe("native PSP backend contract", function()
     T.it("the suite is not empty", function()
         T.ok(tonumber(passed) >= 60, "only " .. tostring(passed) .. " cases ran")
     end)
+end)
+
+T.describe("native PSP backend: per-game controls (controls.cfg)", function()
+    for _, case in ipairs({ "none", "custom" }) do
+        local out = child("controls_run.lua", "CTL_CASE=" .. case)
+        local passed, failed = out:match("controls tests: (%d+) passed, (%d+) failed")
+        T.it(case .. ": every case passes", function()
+            if not passed or tonumber(failed) ~= 0 then error(out, 0) end
+        end)
+    end
 end)
 
 sh("rm -rf '" .. scratch .. "' '" .. src .. "'")

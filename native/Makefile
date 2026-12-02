@@ -18,7 +18,7 @@ $(filter-out src/physics/Box2D/%,$(PHYS_OBJS)): CXXFLAGS += -Os
 endif
 # main.o is rebuilt when PHYSICS changes since the last build (both players come from this one tree)
 $(shell [ "$$(cat .physics.stamp 2>/dev/null)" = "$(PHYSICS)" ] || echo "$(PHYSICS)" > .physics.stamp)
-OBJS = $(PHYS_OBJS) src/main.o src/engine.o src/audio.o src/mix.o src/lbit.o src/psp_exec.o src/lastrun.o src/pspurp_remote.o $(addprefix $(LUADIR)/,$(addsuffix .o,$(LUA_SRCS)))
+OBJS = $(PHYS_OBJS) src/main.o src/engine.o src/audio.o src/mix.o src/lbit.o src/psp_exec.o src/lastrun.o src/pspurp_remote.o src/pspurp_controls.o $(addprefix $(LUADIR)/,$(addsuffix .o,$(LUA_SRCS)))
 
 INCDIR = $(LUADIR)
 VERSION ?= dev

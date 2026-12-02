@@ -2009,6 +2009,46 @@ local function axis_event(name, v)
     if gp.axes[name] ~= v then gp.axes[name] = v; event.push("gamepadaxis", joy, name, v) end
 end
 
+-- ----------------------------------------------------------------------- per-game controls (PSPURP controls.cfg)
+-- native.controls(game folder) gives the game's controls.cfg (format: pspurp-launcher docs/CONTROLS.md) with the
+-- inputs it leaves out filled from its preset, or nil: no file = the player's built-in behaviour, unchanged (the
+-- gamepad always, the keyboard of extras.lua when psp_config says keyboard, the mouse as below). With a file every
+-- input runs its actions: pad:<button> (gamepadpressed + isGamepadDown), key:<k> (keypressed + isDown), ~key:<k>
+-- (isDown only), mouse:1/2/3 (at the virtual pointer), wheel:up/down, axis:<axis>[+/-], sys:screen, sys:mouse,
+-- none; mouse.<INPUT> actions are added while the virtual mouse is on. stick = analog (axes) / mouse (the virtual
+-- mouse starts on) / dpad (the stick is the d-pad inputs) / off. The reserved chords (Select+L, Select+R,
+-- L+R+Start, HOME) stay as they are.
+local CTL
+do
+    local c = N.controls and N.controls(PSP_GAME_DIR or ".")
+    if type(c) == "table" then
+        local function parse(v)
+            local list = {}
+            for tok in tostring(v or ""):gmatch("%S+") do
+                local quiet = tok:sub(1, 1) == "~"
+                if quiet then tok = tok:sub(2) end
+                local kind, a = tok:match("^([%w_]+):(.+)$")
+                if kind then list[#list + 1] = { kind:lower(), a, quiet } end
+            end
+            return list
+        end
+        local MASK = { UP = 0x10, DOWN = 0x40, LEFT = 0x80, RIGHT = 0x20, CROSS = 0x4000, CIRCLE = 0x2000,
+                       SQUARE = 0x8000, TRIANGLE = 0x1000, L = 0x100, R = 0x200, START = 0x8, SELECT = 0x1 }
+        CTL = { name = c.name, preset = c.preset, stick = (c.stick ~= "" and c.stick or "analog"):lower(),
+                mouse = (c.mouse ~= "" and c.mouse or "auto"):lower(), act = {}, mouse_act = {}, keys = false }
+        for input, m in pairs(MASK) do
+            CTL.act[m] = parse((c.act or {})[input])
+            CTL.mouse_act[m] = parse((c.mouse_act or {})[input])
+            for _, l in ipairs({ CTL.act[m], CTL.mouse_act[m] }) do
+                for _, a in ipairs(l) do if a[1] == "key" then CTL.keys = true end end
+            end
+        end
+        if PSP_LOG then PSP_LOG("controls: " .. tostring(c.name) .. " (" .. tostring(c.preset) .. "), stick " .. CTL.stick .. ", mouse " .. CTL.mouse) end
+        if native.lastrun then native.lastrun("note", "controls " .. tostring(c.preset) .. " stick=" .. CTL.stick .. " mouse=" .. CTL.mouse) end
+    end
+end
+PSP_CONTROLS = CTL   -- extras.lua: no pad-to-keyboard table when the game has its own mapping
+
 -- ----------------------------------------------------------------------- virtual mouse
 -- The analog stick moves a pointer (deadzone, acceleration), Cross = button 1, Circle = button 2, L / R = wheel
 -- up / down; mousemoved / mousepressed / mousereleased / wheelmoved and love.mouse in the game's coordinates (the
@@ -2047,6 +2087,8 @@ do
     end
     mouse.set_on = set_on
     if cfg_mode == "on" then set_on(true, "mouse.cfg") elseif cfg_mode == "off" then mouse.decided = true
+    elseif CTL and (CTL.mouse == "on" or (CTL.mouse ~= "off" and CTL.stick == "mouse")) then set_on(true, "controls.cfg")
+    elseif CTL and CTL.mouse == "off" then mouse.decided = true
     elseif PSP_CONFIG.mouse == true then set_on(true, "psp_config")
     elseif PSP_CONFIG.mouse == false then mouse.decided = true end
     publish()
@@ -2107,6 +2149,7 @@ local function mouse_step(mask, prev, lx, ly)
             love.event.push("mousemoved", nx, ny, dx, dy, false)
         end
     end
+    if CTL then return end   -- controls.cfg: the mouse buttons are its mouse.<INPUT> actions
     for _, b in ipairs({ { 0x4000, 1 }, { 0x2000, 2 } }) do
         local was, now = bit.band(prev, b[1]) ~= 0, bit.band(mask, b[1]) ~= 0
         if was ~= now then
@@ -2139,16 +2182,87 @@ function g._drawCursor()
     g.pop()
     g.setColor(r, gg, b, a)
 end
+-- controls.cfg: an input goes down / up; the actions run at the press are the ones undone at the release
+local ctl_input
+if CTL then
+    local held, loud, pads, active = {}, {}, {}, {}
+    local function key(k, down, quiet)
+        held[k] = (held[k] or 0) + (down and 1 or -1); if held[k] <= 0 then held[k] = nil end
+        if quiet then return end
+        local n = (loud[k] or 0) + (down and 1 or -1)
+        loud[k] = n > 0 and n or nil
+        if (down and n == 1) or (not down and n <= 0) then event.push(down and "keypressed" or "keyreleased", k, k, false) end
+    end
+    local function run(a, down)
+        local kind, arg = a[1], a[2]
+        if kind == "pad" then
+            local n = (pads[arg] or 0) + (down and 1 or -1)
+            pads[arg] = n > 0 and n or nil
+            if (down and n == 1) or (not down and n <= 0) then btn_event(arg, down) end
+        elseif kind == "key" then key(arg, down, a[3])
+        elseif kind == "mouse" then
+            local b = tonumber(arg)
+            if b then mouse.down[b] = down or nil; event.push(down and "mousepressed" or "mousereleased", mouse.x, mouse.y, b, false, 1) end
+        elseif kind == "wheel" then
+            if down then event.push("wheelmoved", 0, arg == "down" and -1 or 1) end
+        elseif kind == "axis" then
+            local name, sign = arg:match("^(%a+)([+-]?)$")
+            if name and gp.axes[name] then
+                local v = down and (sign == "-" and -1 or 1) or 0
+                if gp.axes[name] ~= v then gp.axes[name] = v; event.push("gamepadaxis", joy, name, v) end
+            end
+        elseif kind == "sys" and down then
+            if arg == "screen" and g._cycleView then g._cycleView() elseif arg == "mouse" then mouse.toggle() end
+        end
+    end
+    ctl_input = function(m, down)
+        if down then
+            local list = {}
+            for _, a in ipairs(CTL.act[m]) do list[#list + 1] = a end
+            if mouse.on then for _, a in ipairs(CTL.mouse_act[m]) do list[#list + 1] = a end end
+            active[m] = list
+            for _, a in ipairs(list) do run(a, true) end
+        else
+            local list = active[m]; active[m] = nil
+            if list then for _, a in ipairs(list) do run(a, false) end end
+        end
+    end
+    if CTL.keys then
+        local function down(...)
+            for i = 1, select("#", ...) do
+                local k = select(i, ...)
+                if type(k) == "table" then for _, kk in ipairs(k) do if held[kk] then return true end end
+                elseif held[k] then return true end
+            end
+            return false
+        end
+        love.keyboard.isDown = down
+        love.keyboard.isScancodeDown = down
+        love.keyboard.hasKeyboard = function() return true end
+    end
+end
 local sent_added = false
 function event.pump()
     if not sent_added then sent_added = true; event.push("joystickadded", joy) end
     frame_no = frame_no + 1
     local mask, lx, ly = N.pad()
+    if CTL then
+        local st = CTL.stick
+        if st == "off" then lx, ly = 0, 0
+        elseif st == "dpad" and not mouse.on then
+            -- the stick is the d-pad inputs (half tilt)
+            if ly < -0.5 then mask = mask + (bit.band(mask, 0x10) == 0 and 0x10 or 0) end
+            if ly > 0.5 then mask = mask + (bit.band(mask, 0x40) == 0 and 0x40 or 0) end
+            if lx < -0.5 then mask = mask + (bit.band(mask, 0x80) == 0 and 0x80 or 0) end
+            if lx > 0.5 then mask = mask + (bit.band(mask, 0x20) == 0 and 0x20 or 0) end
+            lx, ly = 0, 0
+        end
+    end
     if not mouse.decided and frame_no > 1 then mouse_auto() end
     if mouse.on then
         mouse_step(mask, prev_mask, lx, ly)
-        -- L / R: the wheel (not with Select: Select+L / Select+R are chords)
-        if bit.band(mask, 0x1) == 0 then
+        -- L / R: the wheel (not with Select: Select+L / Select+R are chords; controls.cfg: its mouse.L / mouse.R)
+        if not CTL and bit.band(mask, 0x1) == 0 then
             if bit.band(mask, 0x100) ~= 0 and bit.band(prev_mask, 0x100) == 0 then love.event.push("wheelmoved", 0, 1) end
             if bit.band(mask, 0x200) ~= 0 and bit.band(prev_mask, 0x200) == 0 then love.event.push("wheelmoved", 0, -1) end
         end
@@ -2161,7 +2275,10 @@ function event.pump()
                 -- Select is a chord key: Select+L cycles the view mode (no Select for the game then); alone, the game
                 -- gets its press and release when Select is let go
                 if now then sel_chord = false
-                elseif not sel_chord then btn_event("back", true); btn_event("back", false) end
+                elseif not sel_chord then
+                    if CTL then ctl_input(0x1, true); ctl_input(0x1, false)
+                    else btn_event("back", true); btn_event("back", false) end
+                end
             elseif bit1 == 0x100 and bit.band(mask, 0x1) ~= 0 and now then
                 sel_chord = true; l_eaten = true
                 if g._cycleView then g._cycleView() end
@@ -2172,6 +2289,8 @@ function event.pump()
                 mouse.toggle()
             elseif bit1 == 0x200 and not now and r_eaten then
                 r_eaten = false
+            elseif CTL then
+                ctl_input(bit1, now)
             else
                 btn_event(b[2], now)
             end
@@ -2179,7 +2298,9 @@ function event.pump()
     end
     prev_mask = mask
     -- with the mouse on, the stick still feeds the axes of a game that reads them (it moves with the stick there)
-    if not mouse.on or axes_read or love.gamepadaxis or love.joystickaxis then axis_event("leftx", lx); axis_event("lefty", ly) end
+    if (not mouse.on or axes_read or love.gamepadaxis or love.joystickaxis) and not (CTL and CTL.stick ~= "analog" and CTL.stick ~= "mouse") then
+        axis_event("leftx", lx); axis_event("lefty", ly)
+    end
     if autoplay_co and coroutine.status(autoplay_co) ~= "dead" then
         local ok, err = coroutine.resume(autoplay_co)
         if not ok then PSP_LOG("autoplay error: " .. tostring(err)); autoplay_co = nil end

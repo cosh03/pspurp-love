@@ -21,6 +21,7 @@
 #include "lua.h"
 #include "lauxlib.h"
 #include "pspurp_remote.h"
+#include "pspurp_controls.h"
 
 /* LOAD_PROF builds (load profiling, not shipped): until game_loaded every native function and a few inner steps
    are timed; the loadprof= lines at game_loaded show where the load went. */
@@ -3152,6 +3153,27 @@ static int l_exit(lua_State *L) {
 }
 /* lastrun.log from Lua: native.lastrun(key, value), native.milestone(name), native.stats("fps=.. worst_ms=.."),
  * native.oom(what); native.fatal(msg) = the debug-font error screen, then leave (never returns) */
+/* native.controls(game_dir): the game's controls.cfg (PSPURP controls format 1, docs in pspurp_controls.h), its
+   inputs filled from its preset; nil when the game has none (the player keeps its built-in behaviour).
+   {engine, preset, name, stick, mouse, act = {UP = "pad:dpup key:up", …}, mouse_act = {…}} */
+static int l_controls(lua_State *L) {
+    static pspurp_controls c;
+    int i;
+    if (!pspurp_controls_load(&c, luaL_optstring(L, 1, "."), "love")) return 0;
+    lua_createtable(L, 0, 7);
+    lua_pushstring(L, c.engine); lua_setfield(L, -2, "engine");
+    lua_pushstring(L, c.preset); lua_setfield(L, -2, "preset");
+    lua_pushstring(L, c.name); lua_setfield(L, -2, "name");
+    lua_pushstring(L, c.stick); lua_setfield(L, -2, "stick");
+    lua_pushstring(L, c.mouse); lua_setfield(L, -2, "mouse");
+    lua_createtable(L, 0, PCTL_N);
+    for (i = 0; i < PCTL_N; i++) if (c.act[i][0]) { lua_pushstring(L, c.act[i]); lua_setfield(L, -2, pspurp_ctl_names[i]); }
+    lua_setfield(L, -2, "act");
+    lua_createtable(L, 0, PCTL_N);
+    for (i = 0; i < PCTL_N; i++) if (c.mouse_act[i][0]) { lua_pushstring(L, c.mouse_act[i]); lua_setfield(L, -2, pspurp_ctl_names[i]); }
+    lua_setfield(L, -2, "mouse_act");
+    return 1;
+}
 static int l_lastrun(lua_State *L) { lr_line(luaL_checkstring(L, 1), luaL_optstring(L, 2, "")); return 0; }
 #ifdef LOAD_PROF
 static void lp_report(void);
@@ -3424,7 +3446,7 @@ static const luaL_Reg funcs[] = {
     {"stack_depth", l_stack_depth}, {"shear", l_shear}, {"get_matrix", l_get_matrix}, {"set_matrix", l_set_matrix}, {"mul_matrix", l_mul_matrix},
     {"begin_frame", l_begin}, {"clear", l_clear}, {"end_frame", l_end}, {"scissor", l_scissor}, {"view", l_view}, {"blend", l_blend},
     {"font_load", l_font_load}, {"font_width", l_font_width}, {"font_has", l_font_has}, {"font_draw", l_font_draw}, {"font_filter", l_font_filter},
-    {"pad", l_pad}, {"time", l_time}, {"sleep", l_sleep}, {"mem", l_mem}, {"tex_mem", l_texmem}, {"canvas_new", l_canvas_new}, {"canvas_set", l_canvas_set}, {"suppress", l_suppress}, {"canvas_pixel", l_canvas_pixel}, {"palette", l_palette}, {"cpu", l_cpu}, {"exit", l_exit}, {"home", l_home}, {"lastrun", l_lastrun}, {"milestone", l_milestone}, {"stats", l_lrstats}, {"event", l_event}, {"prof_io", l_prof_io}, {"tex_free", l_tex_free}, {"heap_free", l_heap_free}, {"page_load", l_page_load}, {"page_prefetch", l_page_prefetch}, {"cwd", l_cwd}, {"power_gen", l_power_gen}, {"log_print", l_log_print}, {"prof_stats", l_prof_stats}, {"oom", l_oom}, {"fatal", l_fatal},
+    {"pad", l_pad}, {"time", l_time}, {"sleep", l_sleep}, {"mem", l_mem}, {"tex_mem", l_texmem}, {"canvas_new", l_canvas_new}, {"canvas_set", l_canvas_set}, {"suppress", l_suppress}, {"canvas_pixel", l_canvas_pixel}, {"palette", l_palette}, {"cpu", l_cpu}, {"exit", l_exit}, {"home", l_home}, {"lastrun", l_lastrun}, {"controls", l_controls}, {"milestone", l_milestone}, {"stats", l_lrstats}, {"event", l_event}, {"prof_io", l_prof_io}, {"tex_free", l_tex_free}, {"heap_free", l_heap_free}, {"page_load", l_page_load}, {"page_prefetch", l_page_prefetch}, {"cwd", l_cwd}, {"power_gen", l_power_gen}, {"log_print", l_log_print}, {"prof_stats", l_prof_stats}, {"oom", l_oom}, {"fatal", l_fatal},
     {"listdir", l_listdir}, {"dir_sizes", l_dir_sizes}, {"stat", l_stat}, {"files", l_files}, {"gc_texture", l_gc_texture}, {"mkdir", l_mkdir}, {"remove", l_remove},
     {"prof_mark", l_prof_mark}, {"prof_frame", l_prof_frame},
     {"gdraw_make", l_gdraw_make}, {"canvas_rec", l_canvas_rec}, {"sb_new", l_sb_new}, {"sb_add", l_sb_add}, {"sb_addm", l_sb_addm}, {"sb_clear", l_sb_clear},

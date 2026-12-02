@@ -491,7 +491,8 @@ love.keyboard.hasScreenKeyboard = love.keyboard.hasScreenKeyboard or function() 
 -- arrow and its WASD key, so two-player games on one keyboard start both players).
 --   d-pad  up/w down/s left/a right/d     Cross space (also return, z)   Circle x (also backspace)
 --   Square c (also lshift)   Triangle v (also tab)   Start return   L q   R e
-if (PSP_CONFIG or {}).keyboard then
+-- (a game with its own controls.cfg gets its keys from it instead: love_psp.lua, PSP_CONTROLS)
+if (PSP_CONFIG or {}).keyboard and not PSP_CONTROLS then
     local KEYS = {   -- mask, keys (held), number of them sent as events
         { 0x10, { "up", "w" }, 2 }, { 0x40, { "down", "s" }, 2 }, { 0x80, { "left", "a" }, 2 }, { 0x20, { "right", "d" }, 2 },
         { 0x4000, { "space", "return", "z" }, 1 }, { 0x2000, { "x", "backspace" }, 1 }, { 0x8000, { "c", "lshift" }, 1 },
