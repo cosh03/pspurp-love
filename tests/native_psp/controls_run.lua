@@ -15,6 +15,10 @@ native = dofile(os.getenv("TESTDIR") .. "/mock_native.lua")
 local N = native
 local case = os.getenv("CTL_CASE") or "none"
 os.remove("mouse.cfg")
+do   -- a controls-seen.txt from an earlier run: its keys are not written again
+    local f = io.open("controls-seen.txt", "wb")
+    f:write("# PSPURP: keys the game polled that no PSP button sends (love.keyboard.isDown)\nf\n"); f:close()
+end
 local mask, lx, ly = 0, 0, 0
 N.pad = function() return mask, lx, ly end
 local asked
@@ -102,5 +106,30 @@ else
         end)
     end)
 end
+describe("controls-seen.txt: keys the game polls that no button sends", function()
+    local mapped, unmapped = "up", "j"   -- the keyboard table sends up, not j
+    if case == "custom" then mapped, unmapped = "j", "up" end   -- Cross = key:j
+    local function lines()
+        local f = io.open("controls-seen.txt", "rb"); local t = {}
+        for l in f:read("*a"):gmatch("[^\n]+") do t[#t + 1] = l end
+        f:close(); return t
+    end
+    local function count(name) local n = 0; for _, l in ipairs(lines()) do if l == name then n = n + 1 end end return n end
+    it("an unmapped key is written once, a mapped one never", function()
+        for _ = 1, 5 do love.keyboard.isDown(unmapped); love.keyboard.isDown(mapped) end
+        eq(count(unmapped), 1); eq(count(mapped), 0)
+    end)
+    it("table and several arguments, isScancodeDown too; repeated polls do not rewrite", function()
+        love.keyboard.isScancodeDown({ "h", mapped }); love.keyboard.isDown("h", "g", unmapped)
+        local before = #lines()
+        for _ = 1, 10 do love.keyboard.isDown("h", "g"); love.keyboard.isScancodeDown(unmapped) end
+        eq(#lines(), before); eq(count("h"), 1); eq(count("g"), 1)
+    end)
+    it("the earlier file's keys are kept, not duplicated", function()
+        love.keyboard.isDown("f"); eq(count("f"), 1)
+        eq(lines()[1], "# PSPURP: keys the game polled that no PSP button sends (love.keyboard.isDown)")
+        eq(count(lines()[1]), 1)
+    end)
+end)
 io.write(("controls tests: %d passed, %d failed\n"):format(pass, fail))
 os.exit(fail == 0 and 0 or 1)

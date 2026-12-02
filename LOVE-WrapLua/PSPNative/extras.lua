@@ -492,6 +492,7 @@ love.keyboard.hasScreenKeyboard = love.keyboard.hasScreenKeyboard or function() 
 --   d-pad  up/w down/s left/a right/d     Cross space (also return, z)   Circle x (also backspace)
 --   Square c (also lshift)   Triangle v (also tab)   Start return   L q   R e
 -- (a game with its own controls.cfg gets its keys from it instead: love_psp.lua, PSP_CONTROLS)
+local PAD_KEYS   -- the table below when that mode is on (controls-seen.txt: the keys the pad sends)
 if (PSP_CONFIG or {}).keyboard and not PSP_CONTROLS then
     local KEYS = {   -- mask, keys (held), number of them sent as events
         { 0x10, { "up", "w" }, 2 }, { 0x40, { "down", "s" }, 2 }, { 0x80, { "left", "a" }, 2 }, { 0x20, { "right", "d" }, 2 },
@@ -531,6 +532,68 @@ if (PSP_CONFIG or {}).keyboard and not PSP_CONTROLS then
     love.keyboard.isDown = down
     love.keyboard.isScancodeDown = down
     love.keyboard.hasKeyboard = function() return true end
+    PAD_KEYS = KEYS
+end
+
+-- ── keys the game polls that no button sends (controls-seen.txt) ──
+-- The desktop app reads this file to offer those keys in the controls editor ("learn while playing"). Wraps the
+-- final isDown / isScancodeDown (controls.cfg, the keyboard table above, or the stub). The keys a button sends are
+-- seen from the start; every other name the game asks for is appended once (the file's own lines are read back on
+-- the first new name, so a restart adds nothing twice), at most 64. A table lookup per call; IO errors are ignored.
+do
+    local kb = love.keyboard
+    local seen, loaded, count = {}, false, 0
+    if PSP_CONTROLS then
+        for _, t in ipairs({ PSP_CONTROLS.act, PSP_CONTROLS.mouse_act }) do
+            for _, list in pairs(t) do
+                for _, a in ipairs(list) do if a[1] == "key" then seen[a[2]] = true end end
+            end
+        end
+    elseif PAD_KEYS then
+        for _, k in ipairs(PAD_KEYS) do for _, key in ipairs(k[2]) do seen[key] = true end end
+    end
+    local dir = PSP_GAME_DIR or "."
+    local path = dir .. (dir:sub(-1) == "/" and "" or "/") .. "controls-seen.txt"
+    local HEADER = "# PSPURP: keys the game polled that no PSP button sends (love.keyboard.isDown)\n"
+    local function note(k)
+        if type(k) == "table" then for _, kk in ipairs(k) do if not seen[kk] then note(kk) end end return end
+        if type(k) ~= "string" then return end
+        if not loaded then
+            loaded = true
+            pcall(function()
+                local f = io.open(path, "rb")
+                if not f then return end
+                local data = f:read("*a") or ""; f:close()
+                for line in data:gmatch("[^\r\n]+") do
+                    if line:sub(1, 1) ~= "#" then
+                        if not seen[line] then count = count + 1 end
+                        seen[line] = true
+                    end
+                end
+                if data ~= "" then HEADER = "" end
+            end)
+            if seen[k] then return end
+        end
+        seen[k] = true
+        if count >= 64 then return end
+        count = count + 1
+        pcall(function()
+            local f = io.open(path, "ab")
+            if not f then f = io.open(path, "wb") end   -- the emulator host FS cannot append to a missing file
+            if not f then return end
+            f:write(HEADER, k, "\n"); f:close()
+            HEADER = ""
+        end)
+    end
+    local function wrap(fn)
+        return function(k, ...)
+            if not seen[k] then note(k) end
+            if ... ~= nil then for i = 1, select("#", ...) do local kk = select(i, ...); if not seen[kk] then note(kk) end end end
+            return fn(k, ...)
+        end
+    end
+    kb.isDown = wrap(kb.isDown)
+    kb.isScancodeDown = wrap(kb.isScancodeDown)
 end
 
 -- ── LÖVE 0.10 / 0.9 compatibility ────────────────────────────────
