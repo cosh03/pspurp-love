@@ -1,3 +1,5 @@
+<p align="center"><a href="https://github.com/cosh03/pspurp"><img src="https://raw.githubusercontent.com/cosh03/pspurp/main/assets/brand/pspurp-logo-horizontal-2x.png" width="568" alt="PSPURP – PSP Ultimate Revival Project"></a></p>
+
 # PSPURP – LÖVE Player for PSP
 
 **Play LÖVE (love2d) games on the PSP: a native LÖVE 11.5 runtime for custom firmware PSP homebrew – C engine on
