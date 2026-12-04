@@ -114,6 +114,7 @@ static void scr_frame(void) {   /* per presented frame: give the arena back afte
 #define STBI_NO_THREAD_LOCALS
 #include "stb_image.h"
 #include "lastrun.h"
+#include "cardfile.h"
 #define STB_TRUETYPE_IMPLEMENTATION
 #include "stb_truetype.h"
 
@@ -3346,10 +3347,42 @@ static int l_files(lua_State *L) {
     }
     return 2;
 }
-static int l_mkdir(lua_State *L) { lua_pushboolean(L, mkdir(luaL_checkstring(L, 1), 0777) == 0); return 1; }
+/* card-write safety: mkdir / remove like any card write (not asleep, not below the memory floor, one writer) */
+static int l_mkdir(lua_State *L) {
+    const char *p = luaL_checkstring(L, 1);
+    if (!lr_card_begin("mkdir", 3000000)) { lua_pushboolean(L, 0); return 1; }   /* a deferred save makes it later */
+    int ok = mkdir(p, 0777) == 0;
+    lr_card_end();
+    lua_pushboolean(L, ok); return 1;
+}
 static int l_remove(lua_State *L) {
     const char *p = luaL_checkstring(L, 1);
-    lua_pushboolean(L, remove(p) == 0 || rmdir(p) == 0); return 1;
+    if (!lr_card_begin("remove", 3000000)) { lua_pushboolean(L, 0); return 1; }
+    int ok = remove(p) == 0 || rmdir(p) == 0;
+    lr_card_end();
+    lua_pushboolean(L, ok); return 1;
+}
+/* native.card_write(path, data [, append]): a save / config file through cardfile.c (card lock, .new + rename; kept
+ * in RAM and written later while the PSP sleeps or memory is below the floor). true = written or deferred. */
+static const char *card_abs(const char *p, char *out, int cap) {   /* sceIo needs a full path (libc keeps its own cwd) */
+    if (strchr(p, ':')) return p;
+    char cwd[240]; if (!getcwd(cwd, sizeof cwd)) cwd[0] = 0;
+    size_t c = strlen(cwd);
+    snprintf(out, cap, "%s%s%s", cwd, c && cwd[c - 1] != '/' ? "/" : "", p[0] == '.' && p[1] == '/' ? p + 2 : p);
+    return out;
+}
+static int l_card_write(lua_State *L) {
+    char ab[300];
+    size_t n; const char *p = card_abs(luaL_checkstring(L, 1), ab, sizeof ab), *d = luaL_checklstring(L, 2, &n);
+    int app = lua_toboolean(L, 3);
+    int r = app ? card_append_file(p, d, (int)n) : card_write_file(p, d, (int)n);
+    lua_pushboolean(L, r >= 0); return 1;
+}
+/* native.card_pending(path): the deferred (not yet on the card) contents of a whole-file write, or nil */
+static int l_card_pending(lua_State *L) {
+    char ab[300]; int n = 0; const char *d = card_pending_data(card_abs(luaL_checkstring(L, 1), ab, sizeof ab), &n);
+    if (d) lua_pushlstring(L, d, n); else lua_pushnil(L);
+    return 1;
 }
 
 static void png_chunk(unsigned char **out, const char *type, const unsigned char *data, uint32_t len) {
@@ -3461,7 +3494,7 @@ static const luaL_Reg funcs[] = {
     {"begin_frame", l_begin}, {"clear", l_clear}, {"end_frame", l_end}, {"scissor", l_scissor}, {"view", l_view}, {"blend", l_blend},
     {"font_load", l_font_load}, {"font_width", l_font_width}, {"font_has", l_font_has}, {"font_draw", l_font_draw}, {"font_filter", l_font_filter},
     {"pad", l_pad}, {"time", l_time}, {"sleep", l_sleep}, {"mem", l_mem}, {"tex_mem", l_texmem}, {"canvas_new", l_canvas_new}, {"canvas_set", l_canvas_set}, {"suppress", l_suppress}, {"canvas_pixel", l_canvas_pixel}, {"palette", l_palette}, {"cpu", l_cpu}, {"exit", l_exit}, {"home", l_home}, {"lastrun", l_lastrun}, {"controls", l_controls}, {"controls_changed", l_controls_changed}, {"milestone", l_milestone}, {"stats", l_lrstats}, {"event", l_event}, {"prof_io", l_prof_io}, {"tex_free", l_tex_free}, {"heap_free", l_heap_free}, {"page_load", l_page_load}, {"page_prefetch", l_page_prefetch}, {"cwd", l_cwd}, {"power_gen", l_power_gen}, {"log_print", l_log_print}, {"prof_stats", l_prof_stats}, {"oom", l_oom}, {"fatal", l_fatal},
-    {"listdir", l_listdir}, {"dir_sizes", l_dir_sizes}, {"stat", l_stat}, {"files", l_files}, {"gc_texture", l_gc_texture}, {"mkdir", l_mkdir}, {"remove", l_remove},
+    {"listdir", l_listdir}, {"dir_sizes", l_dir_sizes}, {"stat", l_stat}, {"files", l_files}, {"gc_texture", l_gc_texture}, {"mkdir", l_mkdir}, {"remove", l_remove}, {"card_write", l_card_write}, {"card_pending", l_card_pending},
     {"prof_mark", l_prof_mark}, {"prof_frame", l_prof_frame},
     {"gdraw_make", l_gdraw_make}, {"canvas_rec", l_canvas_rec}, {"sb_new", l_sb_new}, {"sb_add", l_sb_add}, {"sb_addm", l_sb_addm}, {"sb_clear", l_sb_clear},
     {"sb_count", l_sb_count}, {"sb_reserve", l_sb_reserve}, {"sb_color", l_sb_color}, {"sb_range", l_sb_range}, {"sb_draw", l_sb_draw},

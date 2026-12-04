@@ -399,19 +399,33 @@ int pspurp_controls_format(const pspurp_controls *c, const char *section, char *
     return pos >= len - 1 ? -1 : pos;
 }
 
+#ifdef __PSP__
+#ifdef __cplusplus
+extern "C" {
+#endif
+int lr_card_begin(const char *who, unsigned timeout_us) __attribute__((weak));
+void lr_card_end(void) __attribute__((weak));
+#ifdef __cplusplus
+}
+#endif
+#endif
 int pspurp_controls_write_file(const char *path, const char *text, int len) {
     char tmp[260];
     int pos = append(tmp, 0, sizeof tmp, path), n;
     if (append(tmp, pos, sizeof tmp, ".new") >= (int)sizeof tmp - 1) return -1;
 #ifdef __PSP__
     {
+        /* card-write safety (players' lastrun.c, weak: the launcher has none): not while asleep or below the memory
+         * floor, never beside another card write; -4 = not now, the caller keeps its edit and retries */
+        if (lr_card_begin && !lr_card_begin("controls.cfg", 3000000)) return -4;
         SceUID fd = sceIoOpen(tmp, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
-        if (fd < 0) return fd;
-        n = sceIoWrite(fd, text, len);
+        if (fd < 0) { if (lr_card_begin) lr_card_end(); return fd; }
+        n = len > 0 ? sceIoWrite(fd, text, len) : -1;
         sceIoClose(fd);
-        if (n != len) { sceIoRemove(tmp); return -2; }
+        if (n != len) { sceIoRemove(tmp); if (lr_card_begin) lr_card_end(); return -2; }
         sceIoRemove(path);                  /* FAT: rename does not replace an existing file */
         n = sceIoRename(tmp, path);
+        if (lr_card_begin) lr_card_end();
         return n < 0 ? n : 0;
     }
 #else

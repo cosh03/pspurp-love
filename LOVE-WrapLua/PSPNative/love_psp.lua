@@ -48,6 +48,8 @@ function PSP_LEAF_CLASS(C)
 end
 
 function PSP_LOG(msg)
+    -- through the engine's log writer (one card writer at a time, nothing while asleep / below the memory floor)
+    if native.log_print then native.log_print(tostring(msg)); return end
     local f, err = io.open("psp_log.txt", "a")
     if f then f:write(tostring(msg), "\n"); f:close()
     elseif native.lastrun then native.lastrun("log", "(psp_log.txt: " .. tostring(err) .. ") " .. tostring(msg)) end
@@ -165,7 +167,16 @@ fs.getWorkingDirectory = function() return "." end
 fs.setIdentity = function() end
 fs.getIdentity = function() return CFG.identity or "love" end
 fs.isFused = function() return true end   -- a packaged game, like a fused .exe (no game path in arg)
+-- Saves go through native.card_write (cardfile.c): one card writer at a time, nothing while the PSP sleeps or below
+-- the memory floor (HW 2026-12-04: such writes lost the card's whole free space); then the data is kept in RAM and
+-- written as soon as the card is allowed, and reads see it meanwhile (native.card_pending).
+local CW, CP = N.card_write, N.card_pending
+fs._cardWrite = CW
 function fs.read(path, size)
+    if CP then
+        local d = CP(SAVE .. path)
+        if d then if size then d = d:sub(1, size) end return d, #d end
+    end
     local p = resolve(path)
     if not p then return nil, "Could not open file " .. tostring(path) end
     local f, err = io.open(p, "rb")
@@ -177,12 +188,22 @@ end
 function fs.write(path, data)
     save_changed()
     ensure_dirs(path)
+    if CW then
+        if type(data) ~= "string" then data = data:getString() end
+        if CW(SAVE .. path, data, false) then return true end
+        return false, "cannot write " .. path
+    end
     local f = io.open(SAVE .. path, "wb"); if not f then return false, "cannot write " .. path end
     f:write(data); f:close(); return true
 end
 function fs.append(path, data)
     save_changed()
     ensure_dirs(path)
+    if CW then
+        if type(data) ~= "string" then data = data:getString() end
+        if CW(SAVE .. path, data, true) then return true end
+        return false, "cannot append " .. path
+    end
     local f = io.open(SAVE .. path, "ab")
     if not f then f = io.open(SAVE .. path, "wb") end   -- the emulator host FS cannot append to a missing file
     if not f then return false, "cannot append " .. path end

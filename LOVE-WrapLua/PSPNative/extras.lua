@@ -281,17 +281,39 @@ local function alive(self)
     return nf
 end
 local function mark(self) local f = self._f; if f then self._pos = f:seek("cur") or self._pos end end
+-- Writing Files keep no card handle: the data collects in RAM and goes to the card through native.card_write on
+-- flush / close (card-write safety: one writer, nothing while asleep or below the memory floor; deferred, not lost).
+local CW = fs._cardWrite
+local function wcommit(self)
+    local b = self._wb
+    if not b or (#b == 0 and not self._wfirst) then return true end
+    local data = table.concat(b)
+    self._wb = {}
+    local ok = CW(fs.getSaveDirectory() .. self._path, data, not (self._wfirst and self._mode == "w"))
+    self._wfirst = false
+    if love.filesystem._saveChanged then love.filesystem._saveChanged() end
+    return ok
+end
 function File:open(mode)
-    if self._f then return false, "File is already open" end
+    if self._f or self._wb then return false, "File is already open" end
     if mode ~= "r" and mode ~= "w" and mode ~= "a" then error("Invalid file mode: " .. tostring(mode), 2) end
     if mode ~= "r" and love.filesystem._saveChanged then love.filesystem._saveChanged() end   -- cached stats (love_psp.lua)
+    if mode ~= "r" and CW then
+        local dir = self._path:match("^(.*)/[^/]+$")
+        if dir then fs.createDirectory(dir) end
+        self._wb, self._wfirst, self._wsize, self._mode = {}, true, 0, mode
+        return true
+    end
     local f = open_path(self._path, mode)
     if not f then return false, "Could not open file " .. self._path end
     self._f, self._mode, self._gen, self._pos = f, mode, pgen(), 0
     return true
 end
-function File:close() if self._f then self._f:close(); self._f = nil; self._mode = "c" end return true end
-function File:isOpen() return self._f ~= nil end
+function File:close()
+    if self._wb then local ok = wcommit(self); self._wb = nil; self._mode = "c"; return ok end
+    if self._f then self._f:close(); self._f = nil; self._mode = "c" end return true
+end
+function File:isOpen() return self._f ~= nil or self._wb ~= nil end
 function File:getMode() return self._mode end
 function File:getFilename() return self._path end
 function File:getSize()
@@ -312,6 +334,12 @@ function File:read(a, b)
     return data, #data
 end
 function File:write(data, size)
+    if self._wb then
+        if type(data) ~= "string" then data = data:getString() end
+        if size then data = data:sub(1, size) end
+        self._wb[#self._wb + 1] = data; self._wsize = self._wsize + #data
+        return true
+    end
     alive(self)
     if not self._f or self._mode == "r" then return false, "File is not opened for writing" end
     if type(data) ~= "string" then data = data:getString() end
@@ -330,13 +358,13 @@ function File:seek(pos)
     if self._f then local ok = self._f:seek("set", pos) ~= nil; if ok then self._pos = pos end; return ok end
     return false
 end
-function File:tell() return self._f and self._f:seek("cur") or -1 end
+function File:tell() if self._wb then return self._wsize end return self._f and self._f:seek("cur") or -1 end
 function File:isEOF()
     if not self._f then return true end
     local here = self._f:seek("cur")
     return here >= self._f:seek("end") and (self._f:seek("set", here) or true)
 end
-function File:flush() if self._f then self._f:flush() end return true end
+function File:flush() if self._wb then return wcommit(self) end if self._f then self._f:flush() end return true end
 function File:setBuffer() return true end
 function File:getBuffer() return "none", 0 end
 function File:release() self:close(); return true end
@@ -613,6 +641,10 @@ do
         if count >= 64 then return end
         count = count + 1
         pcall(function()
+            if N.card_write then   -- card-write safety (cardfile.c)
+                if N.card_write(path, HEADER .. k .. "\n", true) then HEADER = "" end
+                return
+            end
             local f = io.open(path, "ab")
             if not f then f = io.open(path, "wb") end   -- the emulator host FS cannot append to a missing file
             if not f then return end

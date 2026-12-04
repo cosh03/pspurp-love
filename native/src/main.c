@@ -17,6 +17,7 @@
 #include <pspge.h>
 #include "psp_exec.h"
 #include "lastrun.h"
+#include "cardfile.h"
 #include "pspurp_remote.h"
 #include <malloc.h>
 #include <string.h>
@@ -120,6 +121,8 @@ void psp_leave(const char *reason) {
     if (!strcmp(reason, "home") && !psp_home_requested && psp_combo_quit) reason = "quit";   /* L+R+Start, not HOME */
     if (psp_home_requested || !strcmp(reason, "home")) lr_home_exit_game();
     if (oom_logged && !strcmp(reason, "error")) reason = "oom";
+    card_write_retry(1);   /* a save deferred by the card-write safety gets one more chance */
+    if (card_write_pending()) lr_printf("error", "%d card write(s) still deferred at exit (asleep or low memory)", card_write_pending());
     lr_exit(reason);
     lr_line("leave_step", "audio");
     audio_shutdown();
@@ -275,11 +278,16 @@ static volatile unsigned power_flags[8]; static volatile int power_nflags = 0, p
 static int power_cb(int unknown, int flags, void *arg) {
     (void)unknown; (void)arg;
     power_flags[power_nflags++ & 7] = (unsigned)flags;
+    /* card-write safety (HW 2026-12-04: a card write across a suspend + wake lost the card's whole free space):
+     * lr_suspend takes the card locks (3 s for a write in flight), syncs and keeps them while asleep; they come
+     * back 500 ms after the resume */
     if (flags & (PSP_POWER_CB_SUSPENDING | PSP_POWER_CB_STANDBY)) {
         if (!psp_power_suspended) power_suspends++;
         psp_power_suspended = 1;
+        lr_suspend(1);
     }
     if (flags & PSP_POWER_CB_RESUME_COMPLETE) {
+        lr_suspend(0);
         psp_power_gen++;
         psp_power_suspended = 0;
     }
@@ -294,6 +302,7 @@ void psp_power_simulate(int phase) {
 extern volatile int audio_stream_reopens;
 void power_poll_log(void) {
     static int logged_reopens = 0;
+    card_write_retry(0);   /* every frame: memory floor poll + saves deferred by the card-write safety (cardfile.c) */
     while (power_logged_f < power_nflags && power_nflags - power_logged_f <= 8) { lr_printf("power", "callback flags=%08x", power_flags[power_logged_f & 7]); power_logged_f++; }
     power_logged_f = power_nflags;
     if (audio_stream_reopens != logged_reopens) { logged_reopens = audio_stream_reopens; lr_printf("power", "stream files reopened=%d", logged_reopens); }
