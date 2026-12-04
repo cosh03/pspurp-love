@@ -500,6 +500,22 @@ if (PSP_CONFIG or {}).keyboard then
         { 0x4000, { "space", "return", "z" }, 1 }, { 0x2000, { "x", "backspace" }, 1 }, { 0x8000, { "c", "lshift" }, 1 },
         { 0x1000, { "v", "tab" }, 1 }, { 0x8, { "return" }, 1 }, { 0x100, { "q" }, 1 }, { 0x200, { "e" }, 1 },
     }
+    -- keys the game is known to read (the app's detection, games/<id>/controls-used.txt "key:<k>" lines): a button
+    -- also sends keypressed / keyreleased for those of its keys, not only for its first one(s), so a game that waits
+    -- for keypressed("tab") gets it from Triangle (v, tab) even though only "v" is sent by default
+    local used = {}
+    do
+        local dir = PSP_GAME_DIR or "."
+        local f = io.open(dir .. (dir:sub(-1) == "/" and "" or "/") .. "controls-used.txt", "r")
+        if f then
+            for line in f:lines() do
+                local k = line:match("^%s*key:([%w_]+)")
+                if k then used[k] = true end
+            end
+            f:close()
+        end
+    end
+    local function sends(k, i, key) return i <= k[3] or used[key] end
     local held, prev, ctl = {}, 0, false
     local band = bit.band
     local ev = love.event
@@ -512,7 +528,7 @@ if (PSP_CONFIG or {}).keyboard then
                 ctl = true
                 for _, k in ipairs(KEYS) do
                     if band(prev, k[1]) ~= 0 then
-                        for i, key in ipairs(k[2]) do if i <= k[3] then ev.push("keyreleased", key, key, false) end end
+                        for i, key in ipairs(k[2]) do if sends(k, i, key) then ev.push("keyreleased", key, key, false) end end
                     end
                 end
                 held, prev = {}, 0
@@ -526,7 +542,7 @@ if (PSP_CONFIG or {}).keyboard then
                     for i, key in ipairs(k[2]) do
                         held[key] = (held[key] or 0) + (now and 1 or -1)
                         if held[key] <= 0 then held[key] = nil end
-                        if i <= k[3] then ev.push(now and "keypressed" or "keyreleased", key, key, false) end
+                        if sends(k, i, key) then ev.push(now and "keypressed" or "keyreleased", key, key, false) end
                     end
                 end
             end

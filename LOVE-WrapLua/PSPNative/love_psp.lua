@@ -2109,9 +2109,16 @@ do
         local o = io.open("mouse.cfg", "w"); if o then o:write(mouse.on and "on\n" or "off\n"); o:close() end
     end
     local function used() if not mouse.decided and not mouse.used then mouse.used = true end end
-    m.getPosition = function() used(); return mouse.x, mouse.y end
-    m.getX = function() used(); return mouse.x end
-    m.getY = function() used(); return mouse.y end
+    -- with the pointer off the game sees it in the middle of the screen (not at 0, 0): games that aim or pan the
+    -- camera by the pointer's offset from the centre (ARR World) then look straight ahead
+    local function pos()
+        if mouse.on then return mouse.x, mouse.y end
+        local w, h = g.getDimensions()
+        return w / 2, h / 2
+    end
+    m.getPosition = function() used(); return pos() end
+    m.getX = function() used(); return (pos()) end
+    m.getY = function() used(); local _, y = pos(); return y end
     m.setPosition = function(x, y) mouse.x, mouse.y = tonumber(x) or mouse.x, tonumber(y) or mouse.y end
     m.setX = function(x) mouse.x = tonumber(x) or mouse.x end
     m.setY = function(y) mouse.y = tonumber(y) or mouse.y end
