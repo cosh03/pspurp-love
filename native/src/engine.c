@@ -430,13 +430,21 @@ void psp_native_logf(const char *fmt, ...);
 #define LOGQ 128
 typedef struct { const char *path; char *data; int n; } LogMsg;
 static LogMsg logq[LOGQ]; static int logq_n;
-static SceUID log_sema = -1, log_thread = -1, log_lock = -1;
+static SceUID log_sema = -1, log_thread = -1;
 static char native_log_path[300];
+#define LOG_MAX (256 * 1024)   /* a card log never grows past this: a write allocates its whole extent first */
 static void log_write_now(const char *path, const char *d, int n) {
-    if (log_lock >= 0) sceKernelWaitSema(log_lock, 1, NULL);
+    /* one writer per file at a time (PSP FAT corrupts the card with two handles on one file, HW 2026-12-04):
+       lastrun.log through lastrun.c's own lock, every other log through the shared card-log lock */
+    if (!strcmp(path, lr_file())) { lr_append(d, n); return; }
+    if (!lr_io_lock()) return;   /* busy for 1 s: the lines are dropped, never written unlocked */
     SceUID fd = sceIoOpen(path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_APPEND, 0777);
-    if (fd >= 0) { sceIoWrite(fd, d, n); sceIoClose(fd); }
-    if (log_lock >= 0) sceKernelSignalSema(log_lock, 1);
+    if (fd >= 0) {
+        int size = sceIoLseek32(fd, 0, PSP_SEEK_END);
+        if (size >= 0 && size + n <= LOG_MAX) sceIoWrite(fd, d, n);
+        sceIoClose(fd);
+    }
+    lr_io_unlock();
 }
 static LogMsg log_take(void) {
     LogMsg m = {0, 0, 0};
@@ -478,7 +486,6 @@ static void log_defer(const char *path, const char *d, int n) {
     if (n <= 0) return;
     if (log_thread < 0) {
         log_sema = sceKernelCreateSema("logq", 0, 0, LOGQ + 8, NULL);
-        log_lock = sceKernelCreateSema("logw", 0, 1, 1, NULL);
         log_thread = sceKernelCreateThread("logwriter", log_main, 0x30, 0x2000, 0, NULL);
         if (log_thread >= 0) sceKernelStartThread(log_thread, 0, NULL);
     }

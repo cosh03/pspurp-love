@@ -18,14 +18,40 @@ static long lr_size;
 static int lr_on, lr_done, lr_err;
 static unsigned long long lr_t0;
 static char lr_buf[2600];
+/* One writer at a time: the PSP's FAT driver is not safe for two handles on one file. HW test 2026-12-04
+ * (pspurp-link/../fattest): 3 threads doing open(APPEND)/write/close on one file lost 23% of the lines and leaked
+ * clusters even with clean closes; with a rename/truncate in between it leaked 200+ clusters per run, left
+ * 1166 ghost directory entries, cross-linked the directory and freed a cluster of another file (launcher.log).
+ * The main thread, the watchdog, the loader and the exit callback all log here, so every record is formatted
+ * and written under this semaphore (a line that can't get it within 1 s is dropped, never written unlocked).
+ * The file is also capped (LR_MAX): a log never grows without bound. */
+#define LR_MAX (256 * 1024)
+static SceUID lr_sema = -1;
+static int lr_lock(void) {
+	if (lr_sema < 0) return 1;
+	SceUInt to = 1000000;
+	return sceKernelWaitSema(lr_sema, 1, &to) >= 0;
+}
+static void lr_unlock(void) { if (lr_sema >= 0) sceKernelSignalSema(lr_sema, 1); }
+/* The player's other card logs (native_log.txt, profiler files) share ONE lock with the same rule (1 s, else the
+ * write is dropped): main thread, log writer thread, sound prefetch thread and the quit path all append to them.
+ * Created before main() so no thread can race its creation. */
+static SceUID lr_io_sema = -1;
+__attribute__((constructor)) static void lr_io_init(void) { lr_io_sema = sceKernelCreateSema("cardlog", 0, 1, 1, NULL); }
+int lr_io_lock(void) {
+	if (lr_io_sema < 0) return 1;
+	SceUInt to = 1000000;
+	return sceKernelWaitSema(lr_io_sema, 1, &to) >= 0;
+}
+void lr_io_unlock(void) { if (lr_io_sema >= 0) sceKernelSignalSema(lr_io_sema, 1); }
 
 unsigned lr_tenths(void) {
 	if (!lr_on) return 0;
 	return (unsigned)((sceKernelGetSystemTimeWide() - lr_t0) / 100000ULL);
 }
 
-static void lr_write(const char *s, int n) {
-	if (!lr_on || n <= 0) return;
+static void lr_write(const char *s, int n) {   /* caller holds the lock */
+	if (!lr_on || n <= 0 || lr_size + n > LR_MAX) return;
 	SceUID fd = sceIoOpen(lr_path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_APPEND, 0777);
 	if (fd >= 0) {
 		sceIoLseek32(fd, 0, PSP_SEEK_END);
@@ -35,7 +61,7 @@ static void lr_write(const char *s, int n) {
 	lr_size += n;
 }
 
-void lr_line(const char *key, const char *value) {
+static void lr_line_locked(const char *key, const char *value) {
 	if (!lr_on) return;
 	if (!strcmp(key, "error")) lr_err = 1;
 	int n = snprintf(lr_buf, sizeof lr_buf, "%s=", key);
@@ -53,13 +79,21 @@ void lr_line(const char *key, const char *value) {
 	lr_write(lr_buf, n);
 }
 
+void lr_line(const char *key, const char *value) {
+	if (!lr_on || !lr_lock()) return;
+	lr_line_locked(key, value);
+	lr_unlock();
+}
+
 void lr_printf(const char *key, const char *fmt, ...) {
 	static char tmp[1024];
+	if (!lr_on || !lr_lock()) return;
 	va_list ap;
 	va_start(ap, fmt);
 	vsnprintf(tmp, sizeof tmp, fmt, ap);
 	va_end(ap);
-	lr_line(key, tmp);
+	lr_line_locked(key, tmp);
+	lr_unlock();
 }
 
 void lr_start(const char *path, const char *player, const char *version, const char *game, const char *game_dir,
@@ -75,6 +109,7 @@ void lr_start(const char *path, const char *player, const char *version, const c
 	SceUID fd = sceIoOpen(lr_path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
 	if (fd < 0) return;
 	sceIoClose(fd);
+	if (lr_sema < 0) lr_sema = sceKernelCreateSema("lastrun", 0, 1, 1, NULL);
 	lr_on = 1; lr_size = 0; lr_done = 0;
 	lr_line("lastrun", "1");
 	lr_line("player", player);
@@ -109,6 +144,8 @@ int lr_stats_format(char *out, int cap, const char *pairs) {
 	return n;
 }
 const char *lr_file(void) { return lr_path; }
+/* The engine's log writer thread appends its lastrun.log lines here: lastrun.log has one lock (lr_sema) and one cap. */
+void lr_append(const char *s, int n) { if (!lr_on || !lr_lock()) return; lr_write(s, n); lr_unlock(); }
 void lr_stats(const char *pairs) {
 	if (lr_size > 16 * 1024) return;   /* profile=1 lines are ~400 bytes */
 	unsigned t = lr_tenths();
@@ -134,7 +171,7 @@ void lr_home_exit_game(void) {
 		char b[64];
 		unsigned t = lr_tenths();
 		int n = snprintf(b, sizeof b, "exit=home t=%u.%u\nleave=xmb\n", t / 10, t % 10);
-		lr_write(b, n);
+		if (lr_lock()) { lr_write(b, n); lr_unlock(); }
 	}
 	sceKernelExitGame();
 	for (;;) sceKernelSleepThread();

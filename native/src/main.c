@@ -51,11 +51,14 @@ static FILE *logf_ = NULL;
 /* crash forensics: append + close on every step so the line survives a hard power-off; the free kernel memory
  * (total and largest block, in KB) shows memory pressure before a hardware-only crash */
 static void step(const char *m) {
-    FILE *f = fopen("native_log.txt", "a");
+    int locked = lr_io_lock();   /* native_log.txt: shared card-log lock (1 s, else lastrun.log gets the step) */
+    FILE *f = locked ? fopen("native_log.txt", "a") : NULL;
+    if (locked && !f) lr_io_unlock();
     if (f) {
         fprintf(f, "step %s [free %dKB max %dKB]\n", m, sceKernelTotalFreeMemSize() / 1024, sceKernelMaxFreeMemSize() / 1024);
         fclose(f);
-    } else {   /* no file could be opened: lastrun.log writes need no FILE and no heap */
+        lr_io_unlock();
+    } else {   /* no file could be opened (or the log was busy for 1 s): lastrun.log writes need no FILE and no heap */
         static char b[360];
         snprintf(b, sizeof b, "%s (native_log.txt: errno %d)", m, errno);
         lr_line("step", b);
@@ -75,9 +78,11 @@ volatile int psp_home_requested = 0;
 volatile int psp_combo_quit = 0;          /* L + R + Start held (quit thread): leave to the launcher */
 static volatile int quitting = 0;
 void audio_shutdown(void);
-static void log_line(const char *m) {
+static void log_line(const char *m) {   /* native_log.txt: shared card-log lock, dropped if busy for 1 s */
+    if (!lr_io_lock()) return;
     FILE *f = fopen("native_log.txt", "a");
     if (f) { fprintf(f, "%s\n", m); fclose(f); }
+    lr_io_unlock();
 }
 /* A formatted native_log.txt line from the main thread (audio load forensics); no float printf. */
 void psp_native_logf(const char *fmt, ...) {
@@ -86,8 +91,10 @@ void psp_native_logf(const char *fmt, ...) {
     va_start(ap, fmt);
     vsnprintf(buf, sizeof buf, fmt, ap);
     va_end(ap);
+    if (!lr_io_lock()) return;   /* also called from the sound prefetch thread */
     FILE *f = fopen("native_log.txt", "a");
     if (f) { fprintf(f, "%s [free %dKB max %dKB]\n", buf, sceKernelTotalFreeMemSize() / 1024, sceKernelMaxFreeMemSize() / 1024); fclose(f); }
+    lr_io_unlock();
 }
 
 static void *oom_reserve;
@@ -402,13 +409,15 @@ int main(int argc, char *argv[]) {
     int cd_ok = 1;
     if (shared) cd_ok = chdir(game_dir) == 0;
     if (!shared || !cd_ok) { if (own_dir[0]) chdir(own_dir); }
-    logf_ = fopen("native_log.txt", "w");
+    int boot_locked = lr_io_lock();
+    logf_ = boot_locked ? fopen("native_log.txt", "w") : NULL;
     if (logf_) {
         fprintf(logf_, "boot argv0=%s\n", argc > 0 ? argv[0] : "?");
         if (shared) fprintf(logf_, "game=%s%s return=%s\n", game_dir, cd_ok ? "" : " (chdir FAILED)", ret_eboot[0] ? ret_eboot : "none");
         fflush(logf_);
     }
     if (logf_) { fclose(logf_); logf_ = NULL; }
+    if (boot_locked) lr_io_unlock();
     {   /* lastrun.log in the game folder (the cwd): header + memory at start */
         static char gname[128];
         snprintf(gname, sizeof gname, "%s", shared ? game_dir : own_dir);
@@ -456,7 +465,7 @@ int main(int argc, char *argv[]) {
     if (luaL_dofile(L, boot) != 0) {
         /* boot.lua shows game errors itself: this is an error in the wrapper or in its own error screen */
         const char *err = lua_tostring(L, -1);
-        { FILE *f = fopen("native_log.txt", "a"); if (f) { fprintf(f, "boot.lua error: %s\n", err ? err : "?"); fclose(f); } }
+        if (lr_io_lock()) { FILE *f = fopen("native_log.txt", "a"); if (f) { fprintf(f, "boot.lua error: %s\n", err ? err : "?"); fclose(f); } lr_io_unlock(); }
         psp_fatal(err && *err ? err : "boot.lua failed");
     }
     /* no lua_close: finalizers could free sources the mixer still plays; leaving frees everything anyway */

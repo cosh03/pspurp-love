@@ -18,6 +18,9 @@ void lr_printf(const char *key, const char *fmt, ...) __attribute__((format(prin
 void lr_milestone(const char *name);                 /* milestone=<name> t=<s> */
 void lr_stats(const char *pairs);
 int lr_stats_format(char *out, int cap, const char *pairs);   /* lovewrap-psp: for a writer thread (see engine.c) */
+void lr_append(const char *s, int n);          /* raw append to lastrun.log under its lock (engine log writer) */
+int lr_io_lock(void);                          /* shared lock for the other card logs: 1 s, 0 = drop the write */
+void lr_io_unlock(void);
 const char *lr_file(void);                    /* stats=t=<s> <pairs>; skipped once the file passes 6 KB */
 void lr_exit(const char *reason);                    /* exit=<reason> t=<s>; only the first call writes */
 void lr_leave(const char *target);                   /* leave=launcher <path> | leave=xmb (target NULL) */
