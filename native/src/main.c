@@ -35,6 +35,9 @@
 PSP_MODULE_INFO("PSPURP LOVE", 0, 1, 0);
 PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER | THREAD_ATTR_VFPU);
 PSP_HEAP_SIZE_KB(-1024);
+PSP_HEAP_THRESHOLD_SIZE_KB(3072);   /* this PSPSDK ignores a negative heap size: the heap is the largest free block minus
+                                     * this threshold (default 512 KB). 3 MB stay outside it: thread stacks, audio and the
+                                     * PSPURP HOME menu's 272 KB overlay (without it HOME fell through to the XMB dialog) */
 #include <pspgu.h>
 
 int luaopen_bit(lua_State *L);
@@ -447,6 +450,7 @@ int main(int argc, char *argv[]) {
     if (shared && !cd_ok) {
         lua_pushfstring(L, "The game folder is missing:\n%s", game_dir); lua_setglobal(L, "PSP_BOOT_ERROR");
     }
+    lr_printf("mem", "after_init free_kb=%u max_kb=%u (the HOME menu overlay needs a 272 KB block)", (unsigned)sceKernelTotalFreeMemSize() / 1024, (unsigned)sceKernelMaxFreeMemSize() / 1024);
     lr_milestone("booted");
     lr_printf("cpu", "%d MHz bus %d MHz", scePowerGetCpuClockFrequency(), scePowerGetBusClockFrequency());
     if (luaL_dofile(L, boot) != 0) {
