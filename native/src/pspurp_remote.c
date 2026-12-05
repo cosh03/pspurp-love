@@ -1,13 +1,20 @@
 /* PSPURP remote input for the developer "PC control" mode. MIT.
  * Canonical copy: pspurp-launcher/src/pspurp_remote.{c,h}. Copies: pspurp-menu/src, ags-psp
- * Engine/platform/psp, lovewrap-psp native/src, fake08-psp platform/psp/source. Keep them identical.
+ * Engine/platform/psp, lovewrap-psp native/src, fake08-psp platform/psp/source, renpy-study proto/psp. Keep them
+ * identical (with pspurp_home.h next to them).
  *
- * Only when the stick has PSP/GAME/PSPURP/dev.txt (developer mode) AND PSPLink's usbhostfs is loaded
+ * Only when the stick has <home>/dev.txt (developer mode; home = PSP/GAME/PSPURP, or the folder named in
+ * PSP/PSPURP/home.txt when PSPURP sits in a CAT_ category folder: pspurp_home.h, copy it along) AND PSPLink's usbhostfs is loaded
  * (host0:): a small thread reads host0:/pspurp-input at most every 50 ms (every 1 s while host0: is
  * missing; never before the USB link has been up for 1.5 s) and the code that reads the pad ORs in what it says. Callers never block on USB. The laptop
  * tools (psplink-host press.sh, stick.sh, launch.sh) write the file, one command per line:
  *     <seq> press <buttons hex> <lx|-1> <ly|-1> <ms>
  *     <seq> launch <game id>
+ *     <seq> storage open          (the launcher: switch the link to USB storage; see pspurp_remote_storage)
+ *     <seq> journal ack <n>       (the launcher: the PC has journal entries up to n; see pspurp_journal.h)
+ *     <seq> pending apply         (the launcher: move PSP/PSPURP/pending/ into place, restart if it updated itself)
+ * The launcher also runs it without dev.txt for the everyday link (pspurp_remote_start_link): then only
+ * storage / journal commands count.
  * A seq not seen before starts the command; a press lasts <ms> from when the PSP first read it.
  *
  * Owner detection: apply() looks at the HARDWARE pad (before the remote buttons are ORed in). A real press or a
@@ -18,6 +25,7 @@
  * player's lastrun.log (lr_line, when linked) or to the hook set with pspurp_remote_set_log.
  * No libc: the menu plugin is a kernel module. */
 #include "pspurp_remote.h"
+#include "pspurp_home.h"
 #include <pspkernel.h>
 #include <pspiofilemgr.h>
 
@@ -34,7 +42,12 @@ static volatile int started, active, paused;
 static volatile unsigned r_mask;
 static volatile int r_lx = -1, r_ly = -1;
 static volatile unsigned long long r_until;
-static unsigned last_seq[2] = {0xFFFFFFFF, 0xFFFFFFFF};   /* press, launch */
+static unsigned last_seq[5] = {0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF};   /* press, launch, storage, journal, pending */
+static volatile int pending_apply;
+static volatile int link_user = 0;     /* started by pspurp_remote_start_link without the developer extras */
+static volatile unsigned journal_ack;
+static void (*link_hook)(void);
+static volatile int storage_pending;
 static char launch_id[48];
 static volatile int launch_pending;
 
@@ -46,7 +59,7 @@ static unsigned long long now_us(void) { return sceKernelGetSystemTimeWide(); }
 static volatile unsigned long long owner_last;   /* last real press / stick movement, 0 = none yet */
 static volatile unsigned owner_count;            /* bumps with every owner input (poller writes when it changed) */
 static int owner_on;
-static char game_id[48] = "", writer[24] = "";
+static char game_id[48] = "", writer[24] = "", extra[48] = "";
 static void (*log_hook)(const char *);
 static void owner_log(const char *what) {
 	if (log_hook) log_hook(what);
@@ -55,6 +68,7 @@ static void owner_log(const char *what) {
 static void scopy(char *d, const char *s, int len) { int n = 0; while (s && s[n] && n < len - 1) { d[n] = s[n]; n++; } d[n] = 0; }
 void pspurp_remote_set_game(const char *id, const char *who) { scopy(game_id, id, sizeof game_id); scopy(writer, who, sizeof writer); }
 void pspurp_remote_set_log(void (*fn)(const char *)) { log_hook = fn; }
+void pspurp_remote_set_extra(const char *kv) { scopy(extra, kv, sizeof extra); }
 unsigned pspurp_remote_owner_ms(void) {
 	return owner_last ? (unsigned)(now_us() - owner_last) / 1000 : 0xFFFFFFFF;
 }
@@ -88,6 +102,21 @@ static void parse_line(const char *p) {
 	if (!w[0]) return;
 	unsigned seq = (unsigned)num(w, 10);
 	p = word(p, w, sizeof w);
+	if (streq(w, "journal")) {
+		if (seq == last_seq[3]) return;
+		last_seq[3] = seq;
+		p = word(p, w, sizeof w);
+		if (streq(w, "ack")) { word(p, w, sizeof w); journal_ack = (unsigned)num(w, 10); }
+		return;
+	}
+	if (streq(w, "pending")) {
+		if (seq == last_seq[4]) return;
+		last_seq[4] = seq;
+		word(p, w, sizeof w);
+		if (streq(w, "apply")) pending_apply = 1;
+		return;
+	}
+	if (link_user && !streq(w, "storage")) return;   /* the everyday link: no remote buttons / launches */
 	if (streq(w, "press")) {
 		if (seq == last_seq[0]) return;
 		last_seq[0] = seq;
@@ -108,6 +137,11 @@ static void parse_line(const char *p) {
 		last_seq[1] = seq;
 		word(p, launch_id, sizeof launch_id);
 		if (launch_id[0]) launch_pending = 1;
+	} else if (streq(w, "storage")) {
+		if (seq == last_seq[2]) return;
+		last_seq[2] = seq;
+		word(p, w, sizeof w);
+		if (streq(w, "open")) storage_pending = 1;
 	}
 }
 
@@ -154,6 +188,7 @@ static void status_write(void) {
 	p = cat(p, owner_on ? "1" : "0");
 	p = cat(p, " writer=");
 	p = cat(p, writer[0] ? writer : "-");
+	if (extra[0]) { p = cat(p, " "); p = cat(p, extra); }
 	cat(p, "\n");
 	int same = 1;
 	for (int i = 0; i < (int)sizeof st && same; i++) { if (st[i] != last_status[i]) same = 0; if (!st[i]) break; }
@@ -169,6 +204,7 @@ static int poller(SceSize args, void *argp) {
 		if (paused) { sceKernelDelayThread(200000); continue; }
 		if (!link_ready()) { sceKernelDelayThread(200000); continue; }
 		status_write();
+		if (link_hook) link_hook();
 		SceUID fd = sceIoOpen("host0:/pspurp-input", PSP_O_RDONLY, 0);
 		if (fd < 0) {
 			/* 0x80020321: no host0: device (PSPLink not loaded yet) */
@@ -190,7 +226,7 @@ static int poller(SceSize args, void *argp) {
 				}
 			}
 		}
-		sceKernelDelayThread(50000);
+		sceKernelDelayThread(link_user ? 250000 : 50000);
 	}
 	return 0;
 }
@@ -198,10 +234,16 @@ static int poller(SceSize args, void *argp) {
 int pspurp_remote_start(int kernel) {
 	if (active) return 1;   /* not started yet, or started without dev.txt: (re)check */
 	started = 1;
-	static const char *FLAGS[] = {"ms0:/PSP/GAME/PSPURP/dev.txt", "ef0:/PSP/GAME/PSPURP/dev.txt"};
 	SceIoStat st;
 	int dev = 0;
-	for (int i = 0; i < 2 && !dev; i++) dev = sceIoGetstat(FLAGS[i], &st) >= 0;
+	for (int i = 0; i < 2 && !dev; i++) {   /* <home>/dev.txt on ms0:, then ef0: */
+		char flag[PSPURP_HOME_MAX + 16];
+		pspurp_home_get(i ? "ef0:" : "ms0:", flag, PSPURP_HOME_MAX);
+		int n = 0;
+		while (flag[n]) n++;
+		scopy(flag + n, "/dev.txt", 9);
+		dev = sceIoGetstat(flag, &st) >= 0;
+	}
 	if (!dev) return 0;
 	SceUID th = sceKernelCreateThread("pspurp remote", poller, kernel ? 0x11 : 0x18, 0x2000, kernel ? 0 : PSP_THREAD_ATTR_USER, NULL);
 	if (th < 0) return 0;
@@ -209,6 +251,20 @@ int pspurp_remote_start(int kernel) {
 	active = 1;
 	return 1;
 }
+
+int pspurp_remote_start_link(int dev, void (*hook)(void)) {
+	link_hook = hook;
+	if (active) { if (dev) link_user = 0; return 1; }
+	started = 1;
+	link_user = !dev;
+	SceUID th = sceKernelCreateThread("pspurp remote", poller, 0x18, 0x2000, PSP_THREAD_ATTR_USER, NULL);
+	if (th < 0) return 0;
+	sceKernelStartThread(th, 0, NULL);
+	active = 1;
+	return 1;
+}
+int pspurp_remote_pending_apply(void) { int a = pending_apply; pending_apply = 0; return a; }
+unsigned pspurp_remote_journal_ack(void) { unsigned a = journal_ack; journal_ack = 0; return a; }
 
 int pspurp_remote_active(void) { return active; }
 void pspurp_remote_pause(int p) { paused = p; if (p) up_since = 0; }
@@ -243,6 +299,14 @@ void pspurp_remote_apply(SceCtrlData *pad) {
 	if (r_lx >= 0) pad->Lx = (unsigned char)(r_lx > 255 ? 255 : r_lx);
 	if (r_ly >= 0) pad->Ly = (unsigned char)(r_ly > 255 ? 255 : r_ly);
 }
+
+int pspurp_remote_storage(void) {
+	if (!storage_pending) return 0;
+	storage_pending = 0;
+	return 1;
+}
+unsigned pspurp_remote_storage_seq(void) { return last_seq[2]; }
+void pspurp_remote_storage_seen(unsigned seq) { last_seq[2] = seq; }
 
 int pspurp_remote_launch(char *id, int len) {
 	if (!launch_pending) return 0;
