@@ -748,10 +748,10 @@ do
         if rgba and g._ImageData._fromRGBA then return g._ImageData._fromRGBA(g.getWidth(), g.getHeight(), rgba) end
         return love.image.newImageData(g.getWidth(), g.getHeight())
     end
-    -- shaders are stubs: the 0.10 send variants and getExternVariable as well
+    -- shaders draw unshaded (or as a recognised trivial one): the 0.10 send variants go to send
     local Sh = getmetatable(g.newShader())
     if Sh then
-        for _, k in ipairs({ "sendInt", "sendBoolean", "sendFloat", "sendMatrix", "sendTexture" }) do Sh[k] = Sh[k] or noop end
+        for _, k in ipairs({ "sendInt", "sendBoolean", "sendFloat", "sendMatrix", "sendTexture" }) do Sh[k] = Sh[k] or Sh.send or noop end
         Sh.getExternVariable = Sh.getExternVariable or function() return nil end
         Sh.getChannels = Sh.getChannels or function(self) return self.getChannelCount and self:getChannelCount() or 2 end
     end
@@ -1091,6 +1091,7 @@ if PSP_FLAGS and PSP_FLAGS.push_all then
         { "getColor", "setColor" }, { "getBackgroundColor", "setBackgroundColor" }, { "getBlendMode", "setBlendMode" },
         { "getFont", "setFont" }, { "getShader", "setShader" }, { "getCanvas", "setCanvas" },
         { "getScissor", "setScissor" }, { "getLineWidth", "setLineWidth" }, { "getLineStyle", "setLineStyle" },
+        { "getStencilTest", "setStencilTest" },
         { "getLineJoin", "setLineJoin" }, { "getPointSize", "setPointSize" }, { "getColorMask", "setColorMask" },
     }
     local function same(a, b)

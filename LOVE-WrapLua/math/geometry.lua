@@ -116,5 +116,81 @@ function love.math.newBezierCurve(...)
     function curve:getDegree()
         return #self._pts / 2 - 1
     end
+    function curve:setControlPoint(i, x, y)
+        local n = #self._pts / 2
+        if i < 0 then i = i + n + 1 end
+        self._pts[(i-1)*2+1], self._pts[(i-1)*2+2] = x, y
+    end
+    -- i: the index the new point gets (default: append; negative counts from the end)
+    function curve:insertControlPoint(x, y, i)
+        local n = #self._pts / 2
+        i = i or -1
+        if i < 0 then i = i + n + 2 end
+        if i < 1 then i = 1 elseif i > n + 1 then i = n + 1 end
+        table.insert(self._pts, (i-1)*2+1, y)
+        table.insert(self._pts, (i-1)*2+1, x)
+    end
+    function curve:removeControlPoint(i)
+        local n = #self._pts / 2
+        if i < 0 then i = i + n + 1 end
+        table.remove(self._pts, (i-1)*2+1); table.remove(self._pts, (i-1)*2+1)
+    end
+    function curve:translate(dx, dy)
+        local p = self._pts
+        for i = 1, #p, 2 do p[i], p[i+1] = p[i] + dx, p[i+1] + dy end
+    end
+    function curve:rotate(angle, ox, oy)
+        ox, oy = ox or 0, oy or 0
+        local c, s, p = math.cos(angle), math.sin(angle), self._pts
+        for i = 1, #p, 2 do
+            local x, y = p[i] - ox, p[i+1] - oy
+            p[i], p[i+1] = x * c - y * s + ox, x * s + y * c + oy
+        end
+    end
+    function curve:scale(sc, ox, oy)
+        ox, oy = ox or 0, oy or 0
+        local p = self._pts
+        for i = 1, #p, 2 do p[i], p[i+1] = (p[i] - ox) * sc + ox, (p[i+1] - oy) * sc + oy end
+    end
+    -- the derivative is a Bezier curve of one degree less: n * (P[i+1] - P[i])
+    function curve:getDerivative()
+        local p, d = self._pts, {}
+        local deg = #p / 2 - 1
+        for i = 1, #p - 2, 2 do d[#d+1] = deg * (p[i+2] - p[i]); d[#d+1] = deg * (p[i+3] - p[i+1]) end
+        return love.math.newBezierCurve(d)
+    end
+    -- the part of the curve between t1 and t2 as its own curve (de Casteljau split twice)
+    local function split(p, t)   -- control points of the [t, 1] part
+        local n = #p / 2
+        local left, work = {}, {}
+        for i = 1, #p do work[i] = p[i] end
+        local right = {}
+        for step = 0, n - 1 do
+            right[(n-1-step)*2+1], right[(n-1-step)*2+2] = work[(n-1-step)*2+1], work[(n-1-step)*2+2]
+            for i = 1, (n - 1 - step) * 2, 2 do
+                work[i] = work[i] + t * (work[i+2] - work[i]); work[i+1] = work[i+1] + t * (work[i+3] - work[i+1])
+            end
+        end
+        return right
+    end
+    function curve:getSegment(t1, t2)
+        if t1 > t2 then t1, t2 = t2, t1 end
+        local p = self._pts
+        local r = t1 < 1 and split(p, t1) or p
+        -- now [t1, 1] mapped to [0, 1]; cut at the new parameter for t2 and keep the left part
+        local u = t1 < 1 and (t2 - t1) / (1 - t1) or 1
+        local rev = {}
+        for i = #r - 1, 1, -2 do rev[#rev+1] = r[i]; rev[#rev+1] = r[i+1] end
+        local l = split(rev, 1 - u)
+        local out = {}
+        for i = #l - 1, 1, -2 do out[#out+1] = l[i]; out[#out+1] = l[i+1] end
+        return love.math.newBezierCurve(out)
+    end
+    function curve:renderSegment(startpoint, endpoint, depth)
+        return self:getSegment(startpoint, endpoint):render(depth)
+    end
+    function curve:type() return "BezierCurve" end
+    function curve:typeOf(t) return t == "BezierCurve" or t == "Object" end
+    function curve:release() return true end
     return curve
 end

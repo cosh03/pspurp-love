@@ -1028,11 +1028,34 @@ static unsigned pack_color(lua_State *L, int i) {
     #define C8(v) ((unsigned)((v) < 0 ? 0 : (v) > 1 ? 255 : (v) * 255.0f + 0.5f))
     return (C8(a) << 24) | (C8(b) << 16) | (C8(g) << 8) | C8(r);
 }
+/* Shader fallback (native.shade): the GE has no programmable stage, so the Lua side recognises a few trivial pixel
+   shaders and the draws are changed to match. 1 = solid: rgb = the draw colour (or a fixed colour), alpha =
+   texel alpha * colour alpha (silhouettes, hit flashes, tints): texture function BLEND with the env colour = the
+   colour. 2 = grey: luminance mixed in by shade_amt; exact on paletted textures (a grey copy of the palette) and
+   on untextured draws, other textures draw unshaded. */
+static int shade_mode, shade_fixed; static unsigned shade_rgb; static float shade_amt = 1;
+static inline unsigned grey_px(unsigned c, float amt) {
+    float r = c & 255, g = c >> 8 & 255, b = c >> 16 & 255;
+    float y = 0.299f * r + 0.587f * g + 0.114f * b;
+    unsigned R = (unsigned)(r + (y - r) * amt + 0.5f), G = (unsigned)(g + (y - g) * amt + 0.5f), B = (unsigned)(b + (y - b) * amt + 0.5f);
+    return (c & 0xFF000000u) | (B > 255 ? 255 : B) << 16 | (G > 255 ? 255 : G) << 8 | (R > 255 ? 255 : R);
+}
+static void load_clut(const Tile *k) {
+    int n = k->fmt == 1 ? 256 : 16;
+    if (shade_mode == 2 && shade_amt > 0) {   /* a grey copy in list memory (16-byte aligned), read by this draw only */
+        uintptr_t p = ((uintptr_t)sceGuGetMemory(n * 4 + 16) + 15) & ~(uintptr_t)15;
+        uint32_t *g = (uint32_t *)p;
+        for (int i = 0; i < n; i++) g[i] = grey_px(k->clut[i], shade_amt);
+        sceGuClutMode(GU_PSM_8888, 0, 0xFF, 0); sceGuClutLoad(n / 8, g); bound_clut = NULL;
+        return;
+    }
+    if (bound_clut != k->clut) { sceGuClutMode(GU_PSM_8888, 0, 0xFF, 0); sceGuClutLoad(n / 8, k->clut); bound_clut = k->clut; }
+}
 static void bind_tile(const Tile *k, int linear) {
     if (!tex_mode_on) { sceGuEnable(GU_TEXTURE_2D); tex_mode_on = 1; }
     if (bound_px != k->px) {
         if (FMT_IDX(k->fmt)) {
-            if (bound_clut != k->clut) { sceGuClutMode(GU_PSM_8888, 0, 0xFF, 0); sceGuClutLoad(k->fmt == 1 ? 32 : 2, k->clut); bound_clut = k->clut; }
+            load_clut(k);
             sceGuTexMode(k->fmt == 1 ? GU_PSM_T8 : GU_PSM_T4, 0, 0, k->swz);
         } else sceGuTexMode(k->fmt == 3 ? GU_PSM_5650 : k->fmt == 4 ? GU_PSM_5551 : k->fmt == 5 ? GU_PSM_4444 : GU_PSM_8888, 0, 0, k->swz);
         sceGuTexImage(0, k->pw, k->ph, TBW(k), k->px);
@@ -1080,10 +1103,30 @@ static void *junk_buf;
 static int cur_blend;   /* defined with the recorded canvases below */
 static int view_mode;   /* see l_view_mode */
 static const unsigned char canvas_alpha_lv[8][2] = { {0, 32}, {32, 64}, {64, 96}, {96, 128}, {128, 160}, {160, 192}, {192, 224}, {224, 255} };   /* {above, becomes} */
+/* love.graphics.stencil / setStencilTest. On the GE the stencil buffer IS the framebuffer's alpha byte. The screen's
+   alpha is never shown, so there the stencil gets all 8 bits; a canvas needs its alpha, so there the stencil lives in
+   the 2 low alpha bits (an opaque pixel stays 252..255). Nothing changes for a game until its first stencil() call
+   (st_used): from then on ordinary draws leave the stencil bits alone (pixel mask) and clears zero them. */
+static int st_used, st_write, st_op = GU_REPLACE, st_val = 1, st_func = -1, st_ref;
+static unsigned st_mask(void) { return cur_target ? 0x03u : 0xFFu; }
+static unsigned st_prot(void) { return st_used ? st_mask() << 24 : 0; }   /* pixel mask bits: 1 = not written */
+static void st_apply(void) {
+    unsigned m = st_mask();
+    if (st_write) {   /* drawing the stencil: colour and the rest of alpha masked, stencil op on every fragment */
+        sceGuPixelMask(0x00FFFFFFu | ((~m & 0xFFu) << 24));
+        sceGuStencilFunc(GU_ALWAYS, st_val & m, m); sceGuStencilOp(GU_KEEP, GU_KEEP, st_op);
+    } else if (st_func >= 0) {
+        sceGuPixelMask(st_prot());
+        sceGuStencilFunc(st_func, st_ref & m, m); sceGuStencilOp(GU_KEEP, GU_KEEP, GU_KEEP);
+    } else {
+        sceGuPixelMask(st_prot());
+        sceGuStencilFunc(GU_ALWAYS, 0xFF, 0xFF); sceGuStencilOp(GU_KEEP, GU_KEEP, GU_REPLACE);
+    }
+}
 static void canvas_draw_array(int prim, int vtype, int n, const void *v) {
     sceGuStencilOp(GU_KEEP, GU_KEEP, GU_KEEP);
     sceGuDrawArray(prim, vtype, n, 0, v);
-    sceGuPixelMask(0x00FFFFFF);                           /* colour kept, alpha (stencil) writable */
+    sceGuPixelMask(0x00FFFFFF | st_prot());               /* colour kept, alpha (stencil) writable */
     sceGuEnable(GU_ALPHA_TEST);
     sceGuStencilOp(GU_KEEP, GU_KEEP, GU_REPLACE);
     /* Full-res: 8 steps of 32; the faster view modes 4 steps of 64 (every other level: half the extra GE passes) */
@@ -1093,11 +1136,12 @@ static void canvas_draw_array(int prim, int vtype, int n, const void *v) {
         sceGuDrawArray(prim, vtype, n, 0, v);
     }
     sceGuDisable(GU_ALPHA_TEST);
-    sceGuPixelMask(0);
-    sceGuStencilFunc(GU_ALWAYS, 0xFF, 0xFF);
+    st_apply();
 }
 static inline void draw_array(int prim, int vtype, int n, const void *v) {
-    if (cur_target && !cur_target->rec && cur_blend >= 0) {
+    /* while a stencil is drawn or tested the GE's one stencil function is taken: no alpha passes (a canvas then
+       keeps its alpha where such draws land) */
+    if (cur_target && !cur_target->rec && cur_blend >= 0 && !st_write && st_func < 0) {
         if (!(vtype & GU_TEXTURE_32BITF)) {   /* plain colours: opaque ones (the usual fill) need no alpha passes */
             const VertC *c = v; int opaque = 1;
             for (int i = 0; i < n && opaque; i++) opaque = (c[i].color >> 24) == 255;
@@ -1105,6 +1149,22 @@ static inline void draw_array(int prim, int vtype, int n, const void *v) {
         }
         canvas_draw_array(prim, vtype, n, v);
     } else sceGuDrawArray(prim, vtype, n, 0, v);
+}
+/* solid shade: texture function BLEND gives rgb = colour * (1 - texel) + env * texel = the colour when env = the
+   colour, alpha = colour alpha * texel alpha. One env colour per run of vertices with the same rgb. */
+static void shade_solid_draw(VertT *v, int n) {
+    if (shade_fixed) for (int i = 0; i < n; i++) v[i].color = (v[i].color & 0xFF000000u) | shade_rgb;
+    sceGuTexFunc(GU_TFX_BLEND, GU_TCC_RGBA);
+    for (int s = 0; s < n; ) {
+        unsigned rgb = v[s].color & 0xFFFFFFu;
+        int e = s + 3;   /* whole triangles */
+        while (e < n && (v[e].color & 0xFFFFFFu) == rgb && (v[e + 1].color & 0xFFFFFFu) == rgb && (v[e + 2].color & 0xFFFFFFu) == rgb) e += 3;
+        if (e > n) e = n;
+        sceGuTexEnvColor(rgb);
+        draw_array(GU_TRIANGLES, GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D, e - s, v + s);
+        s = e;
+    }
+    sceGuTexFunc(GU_TFX_MODULATE, GU_TCC_RGBA);
 }
 static void flush_batch_(void);
 static void flush_batch(void) { LP_T0; flush_batch_(); LP_ADD(LP_FLUSH); }
@@ -1117,11 +1177,14 @@ static void flush_batch_(void) {
     unsigned t0 = sceKernelGetSystemTimeLow();
     if (nbt) {
         bind_tile(&bt_tile, bt_linear); prof_flushes++;
-        draw_array(GU_TRIANGLES, GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D, nbt, bt);
+        if (shade_mode == 1) shade_solid_draw(bt, nbt);
+        else draw_array(GU_TRIANGLES, GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D, nbt, bt);
         bt += nbt; bt_cap -= nbt; nbt = 0;
     }
     if (nbc) {
         poly_begin(); prof_flushes++;
+        if (shade_mode == 1 && shade_fixed) for (int i = 0; i < nbc; i++) bc[i].color = (bc[i].color & 0xFF000000u) | shade_rgb;
+        else if (shade_mode == 2 && shade_amt > 0) for (int i = 0; i < nbc; i++) bc[i].color = grey_px(bc[i].color, shade_amt);
         draw_array(GU_TRIANGLES, GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D, nbc, bc);
         bc += nbc; bc_cap -= nbc; nbc = 0;
     }
@@ -1743,7 +1806,7 @@ static void canvas_resample(Tex *t, float k) {
     if (!off) {   /* not expected (the block just freed fits): the canvas draws nothing from now on */
         psp_native_logf("canvas %dx%d lost its VRAM while resizing", t->w, t->h);
         free(t->tiles); t->tiles = NULL; bound_px = NULL;
-        if (cur_target == t) { cur_target = NULL; sceGuDrawBufferList(GU_PSM_8888, (void *)(uintptr_t)screen_draw_off, 512); suppress_draw = 1; target_scissor(); }
+        if (cur_target == t) { cur_target = NULL; sceGuDrawBufferList(GU_PSM_8888, (void *)(uintptr_t)screen_draw_off, 512); suppress_draw = 1; target_scissor(); if (st_used) st_apply(); }
         return;
     }
     Tile *tl = &t->tiles[0];
@@ -2072,6 +2135,7 @@ static int l_begin(lua_State *L) {
     bound_px = NULL; bound_clut = NULL; bound_linear = -1; tex_mode_on = 0;
     sceGuDisable(GU_TEXTURE_2D);   /* the GPU keeps the enable bit across frames: make it match tex_mode_on */
     target_scissor();
+    if (st_used) st_apply();
     return 0;
 }
 /* native.canvas_new(w,h) -> tex | nil (no VRAM). RGBA8888, stride 512, usable as a texture with native.draw. */
@@ -2104,6 +2168,7 @@ static int l_canvas_set(lua_State *L) {
     if (t) sceGuDrawBufferList(GU_PSM_8888, (void *)(uintptr_t)t->vram_off, t->tiles[0].bw);
     else sceGuDrawBufferList(GU_PSM_8888, (void *)(uintptr_t)screen_draw_off, 512);
     target_scissor();
+    if (st_used) st_apply();
     bound_px = NULL;                      /* the canvas just rendered must be re-flushed in the texture cache */
     return 0;
 }
@@ -2143,9 +2208,10 @@ static int l_clear(lua_State *L) { trace("clear");
         float xs[4] = {0, w, w, 0}, ys[4] = {0, 0, h, h};
         for (int i = 0; i < 4; i++) { v[i].x = xs[i]; v[i].y = ys[i]; v[i].z = 0; v[i].color = col; }
         poly_begin(); sceGuDisable(GU_BLEND);
-        sceGuStencilFunc(GU_ALWAYS, col >> 24, 0xFF);          /* stencil/alpha := requested alpha */
+        sceGuPixelMask(0); sceGuStencilOp(GU_KEEP, GU_KEEP, GU_REPLACE);
+        sceGuStencilFunc(GU_ALWAYS, (col >> 24) & ~st_prot() >> 24, 0xFF);   /* stencil/alpha := requested alpha (stencil bits 0) */
         sceGuDrawArray(GU_TRIANGLE_FAN, GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D, 4, 0, v);
-        sceGuStencilFunc(GU_ALWAYS, 0xFF, 0xFF);
+        st_apply();
         sceGuEnable(GU_BLEND);
         return 0;
     }
@@ -2154,7 +2220,8 @@ static int l_clear(lua_State *L) { trace("clear");
         int ox = sc_x, oy = sc_y, ow = sc_w, oh = sc_h;
         sceGuScissor(0, 0, SCR_W, SCR_H);
         sceGuClearColor(0xFF000000);
-        sceGuClear(GU_COLOR_BUFFER_BIT);
+        if (st_used) { sceGuPixelMask(0); sceGuClearStencil(0); sceGuClear(GU_COLOR_BUFFER_BIT | GU_STENCIL_BUFFER_BIT); st_apply(); }
+        else sceGuClear(GU_COLOR_BUFFER_BIT);
         VertC *v = sceGuGetMemory(4 * sizeof(VertC));
         float x0 = (float)view_rx, y0 = (float)view_ry, x1 = (float)(view_rx + view_rw), y1 = (float)(view_ry + view_rh);
         float xs[4] = {x0, x1, x1, x0}, ys[4] = {y0, y0, y1, y1};
@@ -2166,7 +2233,8 @@ static int l_clear(lua_State *L) { trace("clear");
         return 0;
     }
     sceGuClearColor(pack_color(L, 1));
-    sceGuClear(GU_COLOR_BUFFER_BIT);
+    if (st_used) { sceGuPixelMask(0); sceGuClearStencil(0); sceGuClear(GU_COLOR_BUFFER_BIT | GU_STENCIL_BUFFER_BIT); st_apply(); }
+    else sceGuClear(GU_COLOR_BUFFER_BIT);
     return 0;
 }
 static int l_end(lua_State *L) {
@@ -2254,6 +2322,56 @@ static int l_view(lua_State *L) {
         view_rw = (int)luaL_checknumber(L, 6); view_rh = (int)luaL_checknumber(L, 7);
     }
     target_scissor();
+    return 0;
+}
+/* native.stencil_begin(op, value, keepvalues): what is drawn until stencil_end writes only the stencil
+   (op: 0 replace, 1 increment, 2 decrement, 3 incrementwrap, 4 decrementwrap, 5 invert); without keepvalues
+   the stencil of the target (inside the scissor) is set to 0 first, as LÖVE does. A recorded canvas has no GE
+   target: its stencil draws are dropped. */
+static int st_suppressed;
+static int l_stencil_begin(lua_State *L) {
+    flush_batch();
+    static const int ops[6] = { GU_REPLACE, GU_INCR, GU_DECR, GU_INCR, GU_DECR, GU_INVERT };
+    int op = (int)luaL_optinteger(L, 1, 0);
+    st_op = ops[op < 0 || op > 5 ? 0 : op]; st_val = (int)luaL_optinteger(L, 2, 1); st_val &= 0xFF;
+    if (cur_target && cur_target->rec) { st_suppressed = !suppress_draw; suppress_draw = 1; return 0; }
+    st_used = 1;
+    if (!lua_toboolean(L, 3)) {
+        unsigned m = st_mask();
+        float w = cur_target ? (float)cur_target->tiles[0].w : (float)SCR_W, h = cur_target ? (float)cur_target->tiles[0].h : (float)SCR_H;
+        VertC *v = sceGuGetMemory(4 * sizeof(VertC));
+        float xs[4] = {0, w, w, 0}, ys[4] = {0, 0, h, h};
+        for (int i = 0; i < 4; i++) { v[i].x = xs[i]; v[i].y = ys[i]; v[i].z = 0; v[i].color = 0; }
+        poly_begin();
+        sceGuPixelMask(~(m << 24)); sceGuStencilFunc(GU_ALWAYS, 0, m); sceGuStencilOp(GU_REPLACE, GU_REPLACE, GU_REPLACE);
+        sceGuDrawArray(GU_TRIANGLE_FAN, GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_2D, 4, 0, v);
+    }
+    st_write = 1; st_apply();
+    return 0;
+}
+static int l_stencil_end(lua_State *L) {
+    (void)L; flush_batch();
+    if (st_suppressed) { suppress_draw = 0; st_suppressed = 0; }
+    st_write = 0; st_apply();
+    return 0;
+}
+/* native.stencil_test([func, value]): func is the GE compare of value against the pixel's stencil (the Lua side
+   turns LÖVE's "pixel compared to value" round); none = off */
+static int l_stencil_test(lua_State *L) {
+    flush_batch();
+    if (lua_isnoneornil(L, 1)) st_func = -1;
+    else { st_func = (int)luaL_checkinteger(L, 1); st_ref = (int)luaL_optinteger(L, 2, 0) & 0xFF; }
+    if (st_used || st_func >= 0) { st_used = 1; st_apply(); }
+    return 0;
+}
+/* native.shade(mode, amount, r, g, b): 0 off, 1 solid (r, g, b given: that colour, else the draw colour), 2 grey */
+static int l_shade(lua_State *L) {
+    flush_batch();
+    shade_mode = (int)luaL_optinteger(L, 1, 0);
+    shade_amt = (float)luaL_optnumber(L, 2, 1);
+    shade_fixed = !lua_isnoneornil(L, 3);
+    if (shade_fixed) shade_rgb = pack_color(L, 3) & 0xFFFFFFu;
+    bound_px = NULL; bound_clut = NULL;   /* the next bind loads the palette again (grey copy or the real one) */
     return 0;
 }
 static int l_blend(lua_State *L) { trace("blend");
@@ -3491,7 +3609,7 @@ static const luaL_Reg funcs[] = {
     {"fill_rect", l_fill_rect}, {"draw_mesh", l_draw_mesh}, {"line", l_line}, {"b64encode", l_b64encode}, {"b64decode", l_b64decode}, {"set_color", l_set_color}, {"get_color", l_get_color}, {"push", l_push}, {"pop", l_pop},
     {"prep_draw", l_prep_draw}, {"origin", l_origin}, {"reset_stack", l_reset_stack}, {"translate", l_translate}, {"scale", l_scale}, {"rotate", l_rotate},
     {"stack_depth", l_stack_depth}, {"shear", l_shear}, {"get_matrix", l_get_matrix}, {"set_matrix", l_set_matrix}, {"mul_matrix", l_mul_matrix},
-    {"begin_frame", l_begin}, {"clear", l_clear}, {"end_frame", l_end}, {"scissor", l_scissor}, {"view", l_view}, {"blend", l_blend},
+    {"begin_frame", l_begin}, {"clear", l_clear}, {"end_frame", l_end}, {"scissor", l_scissor}, {"view", l_view}, {"blend", l_blend}, {"stencil_begin", l_stencil_begin}, {"stencil_end", l_stencil_end}, {"stencil_test", l_stencil_test}, {"shade", l_shade},
     {"font_load", l_font_load}, {"font_width", l_font_width}, {"font_has", l_font_has}, {"font_draw", l_font_draw}, {"font_filter", l_font_filter},
     {"pad", l_pad}, {"time", l_time}, {"sleep", l_sleep}, {"mem", l_mem}, {"tex_mem", l_texmem}, {"canvas_new", l_canvas_new}, {"canvas_set", l_canvas_set}, {"suppress", l_suppress}, {"canvas_pixel", l_canvas_pixel}, {"palette", l_palette}, {"cpu", l_cpu}, {"exit", l_exit}, {"home", l_home}, {"lastrun", l_lastrun}, {"controls", l_controls}, {"controls_changed", l_controls_changed}, {"milestone", l_milestone}, {"stats", l_lrstats}, {"event", l_event}, {"prof_io", l_prof_io}, {"tex_free", l_tex_free}, {"heap_free", l_heap_free}, {"page_load", l_page_load}, {"page_prefetch", l_page_prefetch}, {"cwd", l_cwd}, {"power_gen", l_power_gen}, {"log_print", l_log_print}, {"prof_stats", l_prof_stats}, {"oom", l_oom}, {"fatal", l_fatal},
     {"listdir", l_listdir}, {"dir_sizes", l_dir_sizes}, {"stat", l_stat}, {"files", l_files}, {"gc_texture", l_gc_texture}, {"mkdir", l_mkdir}, {"remove", l_remove}, {"card_write", l_card_write}, {"card_pending", l_card_pending},

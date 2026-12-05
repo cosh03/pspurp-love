@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### 2026-12-05
+
+- Native PSP: `love.graphics.stencil` / `setStencilTest` work, on the GE stencil (= framebuffer alpha; 2 low bits in a
+  canvas). Nothing changes for a game until it draws its first stencil.
+- Native PSP: Shader fallback. `newShader` keeps number uniforms and draws unshaded; solid-colour / tint / white-flash
+  and greyscale pixel shaders are recognised from their source and done with the GE (texture function BLEND with the
+  colour as env colour; a grey copy of the palette). A sampler sent to a shader is not kept alive (Lunar Depot 38
+  held 3.3 MB of textures that way).
+- Native PSP: `love.font` (Rasterizer, GlyphData), Text `add` / `addf` / `setf(wrap)` / `setFont`, raw Joystick API and
+  events, BezierCurve editing / segments / derivative, SpriteBatch layers, draw range and texture in the shared batch,
+  `drawInstanced` / `drawLayer`, Source 3D setters and getters (`setVolumeLimits` was missing: Stone Kingdoms),
+  `love.isVersionCompatible`, deprecation output flag, `image.newCompressedData` raises a clear error.
+
 ### 2026-11-29, branch `psp-hw-boot-trace`
 
 - Hardware isolation after a frame-1 crash on the PSP Street (Soulstice, Disposable) with the build below:

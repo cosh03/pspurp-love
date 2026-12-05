@@ -232,7 +232,7 @@ directory; the PSP and PS3 keep one folder beside the game.
 | newRandomGenerator | ✓ `getState` returns both words as `"s1,s2"` |
 | noise(x, y, z, w) | ✓ Perlin 1D to 4D, 0 to 1 |
 | newTransform | ✓ full 2D affine |
-| newBezierCurve | ✓ evaluate / render |
+| newBezierCurve | ✓ evaluate / render / renderSegment / getSegment / getDerivative, control point edits, translate / rotate / scale |
 | isConvex / triangulate | ✓ (ear clipping) |
 | colorFromBytes / colorToBytes / gammaToLinear / linearToGamma | ✓ |
 
@@ -374,6 +374,17 @@ records its usual emulator and the areas it gets wrong in
   draws to the screen and drawing the Canvas does nothing. Native paths exist:
   vita2d has rendertarget textures with no Lua binding in lpp-vita (a small
   upstream patch), tiny3D has scene-to-texture surfaces; OneLua exposes none.
+- **Native PSP backend: stencil and shaders.** `stencil` / `setStencilTest` / `getStencilTest` (and 0.9's
+  `setStencil` / `setInvertedStencil`) use the GE stencil, which is the framebuffer alpha: 8 bits on the screen, the
+  2 low alpha bits in a canvas (its alpha keeps 6 bits there; draws while a stencil is tested do not raise a canvas's
+  alpha). Every action and compare mode; increment / decrement saturate. `newShader` returns a Shader that keeps
+  number uniforms (`send`, `hasUniform`, `getExternVariable`) and draws unshaded, except for recognised trivial pixel
+  shaders done with the GE: solid colour (rgb = the draw colour or a constant, alpha = texel alpha: silhouettes, hit
+  flashes, tints) and greyscale (optionally mixed by a float uniform; paletted textures and shapes only).
+  `love.font` (Rasterizer / GlyphData metrics over the engine's fonts, `newFont(rasterizer)`), `Text:add` / `addf` /
+  `setf` with wrapping / `setFont`, the raw Joystick view (6 axes, 11 buttons, one hat, `joystickpressed` /
+  `joystickreleased`), SpriteBatch `addLayer` / `setLayer`, `drawInstanced` (one instance) / `drawLayer`, Source 3D
+  getters and setters (stored, not mixed) are there too.
 - **Shader** is a stub, and so is **Mesh** except on the native PSP backend (`love.graphics.newMesh` over `native.draw_mesh`: default vertex format, fan, strip and triangles, vertex map and draw range, single-tile textures up to 512x512). Elsewhere no SDK exposes a programmable pipeline or
   arbitrary vertex submission to Lua, so Shader and Mesh are stubs.
 - **ImageFont** exists only on the native PSP backend (`love.graphics.newImageFont` from a filename, an Image or an

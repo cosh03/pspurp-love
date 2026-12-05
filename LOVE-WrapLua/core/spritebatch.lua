@@ -43,10 +43,25 @@ function love.graphics.newSpriteBatch(image, maxsprites, usage)
         if type(id) ~= "number" or id < 1 or id > count then return end
         put(id, quad_or_x, x, y, r, sx, sy, ox, oy)
     end
+    function sb:addLayer(layer, ...) return self:add(...) end
+    function sb:setLayer(id, layer, ...) return self:set(id, ...) end
     function sb:clear()    count = 0; colored = false end
     function sb:flush()    end
     function sb:getImage() return image end
+    sb.getTexture = sb.getImage
+    function sb:setTexture(t) image = t; self._image = t end
+    sb.setImage = sb.setTexture
     function sb:getCount() return count end
+    function sb:getBufferSize() return math.max(self._maxsprites, count) end
+    function sb:setBufferSize(n) self._maxsprites = n end
+    -- draw range: 1-based first sprite and count (nil = all)
+    local r0, rn
+    function sb:setDrawRange(s, c) if s == nil then r0, rn = nil, nil else r0, rn = math.max(1, math.floor(s)), math.floor(c) end end
+    function sb:getDrawRange() if r0 then return r0, rn end; return 1, count end
+    function sb:detachAttribute() end
+    function sb:release() return true end
+    function sb:type() return "SpriteBatch" end
+    function sb:typeOf(t) return t == "SpriteBatch" or t == "Drawable" or t == "Object" end
     function sb:setColor(r,g,b,a)
         if r == nil then self._color = nil else self._color = {r, g, b, a or 1} end
     end
@@ -58,7 +73,9 @@ function love.graphics.newSpriteBatch(image, maxsprites, usage)
         local qs, xs, ys, rs, sxs, sys, oxs, oys = qs, xs, ys, rs, sxs, sys, oxs, oys
         local br, bg, bb, ba
         if colored then br, bg, bb, ba = lg.getColor() end
-        for i = 1, count do
+        local first, last = 1, count
+        if r0 then first = r0; last = math.min(count, r0 + rn - 1) end
+        for i = first, last do
             if colored then
                 local c = cs[i]
                 if c then lg.setColor(br * c[1], bg * c[2], bb * c[3], ba * c[4]) else lg.setColor(br, bg, bb, ba) end

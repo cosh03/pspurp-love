@@ -57,6 +57,16 @@ end
 
 love = { _version = "11.5", _psp = true }
 function love.getVersion() return 11, 5, 0, "Mysterious Mysteries" end
+-- LÖVE 11.x code runs here ("11.3", 11 or 11, 3, 0); deprecation warnings are never printed
+function love.isVersionCompatible(v, ...)
+    local major = type(v) == "string" and tonumber(v:match("^(%d+)")) or tonumber(v)
+    return major == 11
+end
+do
+local deprecation_output = true
+function love.setDeprecationOutput(b) deprecation_output = b and true or false end
+function love.hasDeprecationOutput() return deprecation_output end
+end
 local love = love
 
 -- Honest capability table, same schema as LOVE-WrapLua's core/capabilities.lua (love._backend).
@@ -1085,14 +1095,148 @@ function Stub:tell() return 0 end
 function Stub:setLooping() end
 function Stub:newImageData() return {} end
 function Stub:getWarnings() return "" end
-g.newShader = function() return setmetatable({ _stub = true }, Stub) end
 g.newVideo = function() return setmetatable({ _stub = true }, Stub) end
 -- cube / array / volume textures (skyboxes, shader inputs): an Image that draws nothing, so a game that makes one for
 -- an effect still runs without it (Hoarder's Horrible House of Stuff)
 local function null_image() return setmetatable({ w = 1, h = 1, _null = true, linear = false }, Image) end
 g.newCubeImage, g.newArrayImage, g.newVolumeImage = null_image, null_image, null_image
-g.setShader = noop
-g.getShader = function() return nil end
+-- instancing needs a vertex shader: the mesh draws once; a layer of an array texture (null here) draws the texture
+function g.drawInstanced(mesh, n, ...) return g.draw(mesh, ...) end
+function g.drawLayer(tex, layer, ...) return g.draw(tex, ...) end
+-- Shaders: the GE has no programmable stage. newShader returns a Shader that takes uniforms (send / hasUniform /
+-- getExternVariable) and draws unshaded, so the game runs on; a few trivial pixel shaders are recognised from their
+-- source and done with the GE (native.shade): "solid" (rgb = the draw colour or a fixed colour, alpha = texel alpha:
+-- silhouettes, hit flashes, tints) and "grey" (luminance, optionally mixed by a float uniform).
+do
+local Shader = {}; Shader.__index = Shader; PSP_LEAF_CLASS(Shader)
+g._Shader = Shader
+local cur_shader
+local function shader_strip(code)
+    code = code:gsub("/%*.-%*/", " "):gsub("//[^\n]*", " ")
+    return code
+end
+-- the body of vec4 effect(...) { ... } with its parameter names, or nil
+local function shader_effect(code)
+    local params, rest = code:match("vec4%s+effect%s*(%b())%s*(.*)")
+    if not params then return nil end
+    local body = rest:match("^(%b{})")
+    if not body then return nil end
+    local names = {}
+    for ty, name in params:gmatch("([%w_]+)%s+([%w_]+)%s*[,%)]") do names[#names + 1] = name end
+    return body:sub(2, -2), names
+end
+local function num(v) return tonumber((v:gsub("[fF]$", ""))) end
+local function classify_shader(code)
+    code = shader_strip(code)
+    local body, p = shader_effect(code)
+    if not body or #p < 3 then return nil end
+    local col, tex, tc = p[1], p[2], p[3]
+    local b = body:gsub("%s+", "")
+    if b:find("discard", 1, true) or b:find("if%(") or b:find("for%(") or b:find("while%(") then return nil end
+    local nret = select(2, b:gsub("return", ""))
+    if nret ~= 1 then return nil end
+    local ret = b:match("return(.-);$") or b:match("return(.-);")
+    if not ret then return nil end
+    local texel = "Texel%(" .. tex .. "," .. tc .. "%)"
+    -- the only texture read is Texel(tex, tc) (directly or through one local), used for its alpha only
+    local texvar = b:match("vec4([%w_]+)=" .. texel .. ";")
+    local avar = b:match("float([%w_]+)=" .. texel .. "%.a;") or b:match("number([%w_]+)=" .. texel .. "%.a;")
+    local nTex = select(2, b:gsub("Texel%(", ""))
+    -- solid: return vec4(<rgb>, <alpha>) where <alpha> reads the texel's alpha (and maybe the colour's)
+    local rgb, alpha
+    local inner = ret:match("^vec4(%b())$")
+    if inner then
+        local args, depth, start = {}, 0, 2
+        for i = 2, #inner - 1 do
+            local ch = inner:sub(i, i)
+            if ch == "(" then depth = depth + 1 elseif ch == ")" then depth = depth - 1
+            elseif ch == "," and depth == 0 then args[#args + 1] = inner:sub(start, i - 1); start = i + 1 end
+        end
+        args[#args + 1] = inner:sub(start, -2)
+        if #args == 2 then rgb, alpha = args[1], args[2]
+        elseif #args == 4 then rgb, alpha = args[1] .. "," .. args[2] .. "," .. args[3], args[4] end
+    end
+    if rgb and nTex == 1 then
+        local aok = alpha:find(texel .. "%.a") or (avar and alpha:find(avar, 1, true)) or (texvar and alpha:find(texvar .. ".a", 1, true))
+        local only_alpha = not (texvar and (b:gsub(texvar .. "%.a", ""):find(texvar .. "[^%w_]")))
+        if aok and only_alpha then
+            if rgb == col .. ".rgb" or rgb == col .. ".xyz" then return { mode = 1 } end
+            local r, gg, bb = rgb:match("^([%d%.]+f?),([%d%.]+f?),([%d%.]+f?)$")
+            if not r then local v = rgb:match("^vec3%(([%d%.]+f?)%)$"); if v then r, gg, bb = v, v, v end end
+            if not r then r, gg, bb = rgb:match("^vec3%(([%d%.]+f?),([%d%.]+f?),([%d%.]+f?)%)$") end
+            if r and num(r) and num(gg) and num(bb) then return { mode = 1, rgb = { num(r), num(gg), num(bb) } } end
+        end
+    end
+    -- grey: one Texel read into a local, a luminance (dot with weights or (r+g+b)/3) and no other texture work
+    if nTex == 1 and texvar then
+        local lum = b:find("dot%(") or b:find(texvar .. "%.r%+" .. texvar .. "%.[gb]%+" .. texvar .. "%.[gb]")
+        if lum and not b:find("sin%(") and not b:find("cos%(") and not b:find("pow%(") and not b:find("step%(")
+            and not b:find("[", 1, true) and not b:find("int(", 1, true) and ret:find("^vec4%(") then
+            local amount
+            if b:find("mix%(") then
+                for ty, name in code:gmatch("extern%s+([%w_]+)%s+([%w_]+)%s*;") do if ty == "float" or ty == "number" then amount = amount or name end end
+                for ty, name in code:gmatch("uniform%s+([%w_]+)%s+([%w_]+)%s*;") do if ty == "float" or ty == "number" then amount = amount or name end end
+                if not amount then return nil end
+            end
+            return { mode = 2, amount = amount }
+        end
+    end
+    return nil
+end
+g._classifyShader = classify_shader
+local function shade_apply(sh)
+    if not N.shade then return end
+    local fx = sh and sh._fx
+    if not fx then N.shade(0)
+    elseif fx.mode == 1 then
+        if fx.rgb then N.shade(1, 1, fx.rgb[1], fx.rgb[2], fx.rgb[3]) else N.shade(1, 1) end
+    else
+        local amt = 1
+        if fx.amount then amt = tonumber(sh._u[fx.amount]) or 0 end
+        N.shade(2, amt)
+    end
+end
+function g.newShader(a, b)
+    local code = ""
+    for _, c in ipairs({ a or "", b or "" }) do
+        if type(c) == "string" then
+            -- a file name instead of source
+            if c ~= "" and #c < 256 and not c:find("[\n;{]") and love.filesystem and love.filesystem.getInfo and love.filesystem.getInfo(c) then
+                c = love.filesystem.read(c) or ""
+            end
+            code = code .. "\n" .. c
+        end
+    end
+    local u = {}
+    for kw, ty, name in code:gmatch("(%a+)%s+([%w_]+)%s+([%w_]+)%s*[;%[=]") do
+        if kw == "extern" or kw == "uniform" then u[#u + 1] = name; u[name] = true end
+    end
+    local ok, fx = pcall(classify_shader, code)
+    return setmetatable({ _u = {}, _names = u, _fx = ok and fx or nil, _code = code }, Shader)
+end
+-- only plain values are kept (an Image or Canvas sent as a sampler would stay alive for nothing: nothing samples it)
+function Shader:send(name, ...)
+    local v = (...)
+    if type(v) == "number" or type(v) == "boolean" then self._u[name] = v end
+    if self == cur_shader and self._fx and self._fx.amount == name then shade_apply(self) end
+end
+function Shader:sendColor() end
+function Shader:hasUniform(name) return self._names[name] == true end
+function Shader:getExternVariable(name)
+    if self._names[name] then return "float", 1, 1 end
+end
+function Shader:getWarnings() return "" end
+function Shader:release() return true end
+function Shader:type() return "Shader" end
+function Shader:typeOf(t) return t == "Shader" or t == "Object" end
+function g.setShader(sh)
+    if sh ~= nil and getmetatable(sh) ~= Shader then sh = nil end
+    if sh == cur_shader then return end
+    cur_shader = sh
+    shade_apply(sh)
+end
+function g.getShader() return cur_shader end
+end
 -- Canvas: render-to-texture in spare VRAM (native.canvas_*): ~960 KB next to the screen buffers, a canvas takes
 -- its 64-aligned width x height x 4 (a 320x180 one 230 KB, a 480x272 one 557 KB). A canvas that does not fit (wider or
 -- taller than 512, or VRAM exhausted) is "null": drawing into it goes to the screen (the general shim scales it to
@@ -1208,6 +1352,9 @@ if N.sb_new then
         if type(id) ~= "number" or id < 1 then return end
         put(self, floor(id), a, b, c, d, e, f, h, i, j, k)
     end
+    -- array textures draw as null images on the PSP: a layer index is accepted and the sprite added as usual
+    function SpriteBatch:addLayer(layer, ...) return self:add(...) end
+    function SpriteBatch:setLayer(id, layer, ...) return self:set(id, ...) end
     function SpriteBatch:clear() N.sb_clear(self._n) end
     function SpriteBatch:flush() end
     function SpriteBatch:getImage() return self._image end
@@ -1448,6 +1595,7 @@ function Font:getFilter()
 end
 function Font:getDPIScale() return 1 end
 function Font:setFallbacks() end
+function Font:getKerning() return 0 end
 function Font:type() return "Font" end
 function Font:typeOf(t) return t == "Font" or t == "Object" end
 function Font:getWrap(text, limit)
@@ -1484,21 +1632,91 @@ function g.newText(font, text)
     return t
 end
 function Text:set(text)
+    self._src = text
+    self.items = nil
     self.segs = segments(text)
     local w = 0
     for _, s in ipairs(self.segs) do local sw = fwidth(self.font, s[2]); s[3] = sw; w = w + sw end
     self.w = w
     local _, n = plain(text):gsub("\n", "")
-    self.h = self.font:getHeight() * (n + 1)
+    self.h = (text == "" or (type(text) == "table" and #self.segs == 0)) and 0 or self.font:getHeight() * (n + 1)
 end
-function Text:setf(text) self:set(text) end
-function Text:clear() self:set("") end
+-- add / addf: more text at its own place and transform; items keep their source so setFont can lay them out again
+function Text:add(text, x, y, r, sx, sy, ox, oy, kx, ky)
+    local items = self.items or {}
+    self.items = items
+    local it = { src = text, segs = segments(text), x = x or 0, y = y or 0, r = r or 0, sx = sx or 1, sy = sy or sx or 1, ox = ox or 0, oy = oy or 0 }
+    local w = 0
+    for _, s in ipairs(it.segs) do local sw = fwidth(self.font, s[2]); s[3] = sw; w = w + sw end
+    local _, n = plain(text):gsub("\n", "")
+    it.w, it.h = w, self.font:getHeight() * (n + 1)
+    items[#items + 1] = it
+    -- the extent of everything added (unrotated)
+    self.w = max(self.w or 0, it.x - it.ox * it.sx + w * it.sx)
+    self.h = max(self.h or 0, it.y - it.oy * it.sy + it.h * it.sy)
+    return #items
+end
+function Text:addf(text, limit, align, x, y, r, sx, sy, ox, oy, kx, ky)
+    local font = self.font
+    local _, lines = font:getWrap(plain(text), limit or 1e9)
+    local first = nil
+    x, y = x or 0, y or 0
+    for i, line in ipairs(lines) do
+        local lw = fwidth(font, line)
+        local dx = 0
+        if align == "center" then dx = floor((limit - lw) / 2) elseif align == "right" then dx = limit - lw end
+        local idx = Text._add(self, line, x, y, r, sx, sy, (ox or 0) - dx, (oy or 0) - (i - 1) * font:getHeight() * (font.lineheight or 1), kx, ky)
+        first = first or idx
+    end
+    return first or 1
+end
+function Text:setf(text, limit, align)
+    if not limit then return self:set(text) end
+    Text._set(self, "")
+    Text._addf(self, text, limit, align, 0, 0)
+end
+function Text:clear() Text._set(self, "") end
 function Text:getWidth() return self.w end
 function Text:getHeight() return self.h end
 function Text:getDimensions() return self.w, self.h end
 function Text:getFont() return self.font end
+function Text:setFont(f)
+    if not f or f == self.font then return end
+    local items = self.items
+    self.font = f
+    Text._set(self, self._src or "")
+    if items then for _, it in ipairs(items) do Text._add(self, it.src, it.x, it.y, it.r, it.sx, it.sy, it.ox, it.oy) end end
+end
+-- the unwrapped methods (the 0.10 colour layer wraps the public ones; internal calls must not convert twice)
+Text._set, Text._add, Text._addf = Text.set, Text.add, Text.addf
 function Text:type() return "Text" end
+function Text:typeOf(t) return t == "Text" or t == "Drawable" or t == "Object" end
+function Text:release() return true end
+local function text_segs(font, segs, x, y, r, sx, sy, ox, oy)
+    local fn = font._f
+    local draw = fn and fontdraw or imgdraw
+    if not fn then fn = font end
+    local penx, n = 0, #segs
+    for i = 1, n do
+        local s = segs[i]
+        local col = s[1]
+        if col then draw(fn, s[2], x, y, r, sx, sy, ox, oy, penx, 0, col[1], col[2], col[3], col[4] or 1)
+        else draw(fn, s[2], x, y, r, sx, sy, ox, oy, penx, 0) end
+        if i < n then penx = penx + (s[3] or fwidth(font, s[2])) end
+    end
+end
 function Text:_draw(x, y, r, sx, sy, ox, oy)
+    local items = self.items
+    if items then
+        g.push(); g.translate(x or 0, y or 0)
+        if r and r ~= 0 then g.rotate(r) end
+        if sx then g.scale(sx, sy or sx) end
+        if ox or oy then g.translate(-(ox or 0), -(oy or 0)) end
+        text_segs(self.font, self.segs, 0, 0)
+        for i = 1, #items do local it = items[i]; text_segs(self.font, it.segs, it.x, it.y, it.r, it.sx, it.sy, it.ox, it.oy) end
+        g.pop()
+        return
+    end
     x, y = x or 0, y or 0   -- draw(text) alone: at the origin, like LÖVE
     local penx = 0
     local font = self.font
@@ -1733,18 +1951,31 @@ end
 function Source:release() N.audio_stop(self._h); return true end
 function Source:type() return "Source" end
 function Source:typeOf(t) return t == "Source" or t == "Object" end
-Source.setPosition = noop
-function Source:getPosition() return 0, 0, 0 end
-Source.setVelocity = noop
-Source.setDirection = noop
-Source.setCone = noop
-Source.setRelative = noop
-Source.setAttenuationDistances = noop
-Source.setRolloff = noop
-Source.setAirAbsorption = noop
-Source.setEffect = noop
-Source.setFilter = noop
+-- 3D audio: the mixer is stereo without positions; the settings are kept so the getters answer what was set
+do
+local function src3(set, get, n, ...)
+    local def = { ... }
+    Source[set] = function(self, ...) local v = { ... }; for i = 1, n do if v[i] == nil then v[i] = def[i] end end; self["_" .. set] = v end
+    Source[get] = function(self) local v = rawget(self, "_" .. set) or def; return unpack(v, 1, n) end
+end
+src3("setPosition", "getPosition", 3, 0, 0, 0)
+src3("setVelocity", "getVelocity", 3, 0, 0, 0)
+src3("setDirection", "getDirection", 3, 0, 0, 0)
+src3("setCone", "getCone", 4, math.pi * 2, math.pi * 2, 0, 0)
+src3("setAttenuationDistances", "getAttenuationDistances", 2, 1, 3.4e38)
+src3("setRolloff", "getRolloff", 1, 1)
+src3("setAirAbsorption", "getAirAbsorption", 1, 0)
+src3("setVolumeLimits", "getVolumeLimits", 2, 0, 1)
+function Source:setRelative(b) self._rel = b and true or false end
+function Source:isRelative() return self._rel or false end
+Source.setEffect = function() return false end
+Source.setFilter = function() return false end
+function Source:getFilter() return nil end
 function Source:getEffect() return false end
+function Source:getActiveEffects() return {} end
+function Source:getFreeBufferCount() return 0 end
+function Source:queue() return false end
+end
 
 love.sound = { newSoundData = function() return setmetatable({ _stub = true }, Stub) end }
 function Stub:setVolume() end
@@ -1968,12 +2199,45 @@ function J:isGamepadDown(...)
 end
 local axes_read = false   -- the game reads the stick as axes (the virtual mouse then leaves the axes fed)
 function J:getGamepadAxis(a) axes_read = true; return gp.axes[a] or 0 end
-function J:getAxis(i) axes_read = true; return 0 end
-function J:getAxisCount() return 0 end
-function J:getButtonCount() return 0 end
-function J:getHatCount() return 0 end
-function J:setVibration() return true end
+-- the raw joystick view of the pad, in SDL game controller order: axes leftx, lefty, rightx, righty, triggerleft,
+-- triggerright; buttons a, b, x, y, back, guide, start, leftstick, rightstick, leftshoulder, rightshoulder; one hat
+do
+local AXES = { "leftx", "lefty", "rightx", "righty", "triggerleft", "triggerright" }
+local RAWBTN = { "a", "b", "x", "y", "back", "guide", "start", "leftstick", "rightstick", "leftshoulder", "rightshoulder" }
+local RAWIDX = {}; for i, n in ipairs(RAWBTN) do RAWIDX[n] = i end
+J._rawidx = RAWIDX
+function J:getAxis(i) axes_read = true; local n = AXES[i]; return n and gp.axes[n] or 0 end
+function J:getAxes() axes_read = true; local a = gp.axes; return a.leftx, a.lefty, a.rightx, a.righty, a.triggerleft, a.triggerright end
+function J:getAxisCount() return 6 end
+function J:getButtonCount() return #RAWBTN end
+function J:getHatCount() return 1 end
+function J:isDown(...)
+    for i = 1, select("#", ...) do local n = RAWBTN[(select(i, ...))]; if n and gp.down[n] then return true end end
+    return false
+end
+function J:getHat(i)
+    if i ~= 1 then return "c" end
+    local d = gp.down
+    local v = (d.dpup and "u" or d.dpdown and "d" or "") .. (d.dpleft and "l" or d.dpright and "r" or "")
+    return v == "" and "c" or v
+end
+function J:getGamepadMapping(input)
+    for i, n in ipairs(AXES) do if n == input then return "axis", i end end
+    if RAWIDX[input] then return "button", RAWIDX[input] end
+    local hat = { dpup = "u", dpdown = "d", dpleft = "l", dpright = "r" }
+    if hat[input] then return "hat", 1, hat[input] end
+    return nil
+end
+function J:getDeviceInfo() return 0x054C, 0x0268, 1 end   -- vendor, product, version (a Sony pad)
+function J:getInstanceID() return 1 end
+local vib_l, vib_r = 0, 0
+function J:setVibration(l, r) vib_l, vib_r = l or 0, r or l or 0; return false end
+function J:getVibration() return vib_l, vib_r end
 function J:isVibrationSupported() return false end
+function J:type() return "Joystick" end
+function J:typeOf(t) return t == "Joystick" or t == "Object" end
+function J:release() return true end
+end
 love.joystick = {
     getJoysticks = function() return { joy } end,
     getJoystickCount = function() return 1 end,
@@ -2023,6 +2287,11 @@ end
 btn_event = function(name, down)
     gp.down[name] = down or nil
     event.push(down and "gamepadpressed" or "gamepadreleased", joy, name)
+    -- LÖVE sends the raw joystick event for a gamepad button as well (queued only for a game that handles it)
+    local raw = J._rawidx[name]
+    if raw and (down and rawget(love, "joystickpressed") or not down and rawget(love, "joystickreleased")) then
+        event.push(down and "joystickpressed" or "joystickreleased", joy, raw)
+    end
 end
 local function axis_event(name, v)
     v = floor(v * 20 + 0.5) / 20
@@ -2401,9 +2670,36 @@ do
         for i = 0, segs - 1 do local a = i / segs * 2 * math.pi; pts[#pts + 1] = x + cos(a) * rx; pts[#pts + 1] = y + sin(a) * (ry or rx) end
         g.polygon(mode, pts)
     end
-    g.stencil, g.setStencilTest, g.getStencilTest = noop, noop, function() return "always", 0 end   -- no stencil buffer: everything draws
+    -- stencil: the GE's stencil is the framebuffer alpha (native.stencil_*, see engine.c): 8 bits on the screen,
+    -- 2 bits in a canvas
+    if N.stencil_begin then
+        local OPS = { replace = 0, increment = 1, decrement = 2, incrementwrap = 3, decrementwrap = 4, invert = 5 }
+        -- LÖVE compares the pixel's stencil to the value; the GE compares the value to the pixel: the order turns round
+        local GE = { never = 0, always = 1, equal = 2, notequal = 3, less = 6, lequal = 7, greater = 4, gequal = 5 }
+        local test_mode, test_value = "always", 0
+        function g.stencil(fn, action, value, keepvalues)
+            N.stencil_begin(OPS[action or "replace"] or 0, tonumber(value) or 1, keepvalues and true or false)
+            local ok, err = pcall(fn)
+            N.stencil_end()
+            if not ok then error(err, 0) end
+        end
+        function g.setStencilTest(mode, value)
+            if mode == nil or mode == "always" then test_mode, test_value = "always", 0; N.stencil_test(); return end
+            local f = GE[mode]
+            if not f then error("Invalid compare mode: " .. tostring(mode), 2) end
+            test_mode, test_value = mode, tonumber(value) or 0
+            N.stencil_test(f, test_value)
+        end
+        function g.getStencilTest() return test_mode, test_value end
+        -- LÖVE 0.9 / 0.10: setStencil(fn) / setInvertedStencil(fn) draw where fn drew (or did not)
+        function g.setStencil(fn) if fn then g.stencil(fn, "replace", 1); g.setStencilTest("greater", 0) else g.setStencilTest() end end
+        function g.setInvertedStencil(fn) if fn then g.stencil(fn, "replace", 1); g.setStencilTest("equal", 0) else g.setStencilTest() end end
+        love._backend.features.stencil = true
+    else
+        g.stencil, g.setStencilTest, g.getStencilTest = function(fn) end, noop, function() return "always", 0 end
+        love._backend.features.stencil = false
+    end
     g.flushBatch = noop
-    love._backend.features.stencil = false
     -- an inert fallback for a host that does not load extras.lua; extras.lua replaces it with the shared ParticleSystem
     g.newParticleSystem = function() return setmetatable({ _stub = true }, { __index = function() return noop end }) end
     love._backend.features.particles = "basic"
@@ -2425,6 +2721,11 @@ do
         return fd
     end
     love.image = love.image or {}
+    -- GPU-compressed textures (DDS / KTX / PKM / ASTC): the GE has none of these formats
+    love.image.isCompressed = love.image.isCompressed or function() return false end
+    love.image.newCompressedData = love.image.newCompressedData or function(f)
+        error("Could not parse compressed data: compressed textures are not supported on the PSP", 2)
+    end
     love.image.newImageData = function(a, h)
         if type(a) == "string" or (type(a) == "table" and a.getString) then   -- path or FileData
             local p = type(a) == "string" and resolve(a) or nil
@@ -2441,6 +2742,78 @@ do
     -- modules LÖVE always has but the PSP engine doesn't implement: present (empty), so games that keep a reference
     -- (font = love.font) or store their own fields in them (font.main = …) still start
     love.font = love.font or {}
+    -- love.font: Rasterizer / GlyphData over the engine's fonts. A Rasterizer holds the Font it describes, so metrics
+    -- come from the same rasterisation the game draws with; glyph bitmaps stay in the engine (GlyphData has the
+    -- metrics and an empty pixel string).
+    do
+        local Rasterizer = {}; Rasterizer.__index = Rasterizer; PSP_LEAF_CLASS(Rasterizer)
+        local GlyphData = {}; GlyphData.__index = GlyphData; PSP_LEAF_CLASS(GlyphData)
+        g._Rasterizer = Rasterizer
+        local function utf8char(c)
+            if c < 0x80 then return string.char(c) end
+            return utf8 and utf8.char and utf8.char(c) or string.char(c % 256)
+        end
+        local function rast(font, kind) return setmetatable({ _font = font, _kind = kind }, Rasterizer) end
+        local F = love.font
+        function F.newTrueTypeRasterizer(a, b)
+            if type(a) == "number" or a == nil then return rast(g.newFont(a or 12), "truetype") end
+            if type(a) == "table" and a.getFilename then a = a:getFilename() end
+            return rast(g.newFont(a, b or 12), "truetype")
+        end
+        function F.newBMFontRasterizer(path, imgs) return rast(g.newFont(path), "bmfont") end
+        function F.newImageRasterizer(img, glyphs, extra) return rast(g.newImageFont(img, glyphs, extra), "image") end
+        function F.newRasterizer(a, b, ...)
+            if type(a) == "string" and a:lower():match("%.fnt$") then return F.newBMFontRasterizer(a, b) end
+            if type(a) == "table" and getmetatable(a) ~= nil and type(b) == "string" then return F.newImageRasterizer(a, b, ...) end
+            return F.newTrueTypeRasterizer(a, b)
+        end
+        function F.newGlyphData(r, glyph) return r:getGlyphData(glyph) end
+        function Rasterizer:getAscent() return self._font:getAscent() end
+        function Rasterizer:getDescent() return self._font:getDescent() end
+        function Rasterizer:getHeight() return self._font:getHeight() end
+        function Rasterizer:getLineHeight() return self._font:getHeight() * (self._font:getLineHeight() or 1) end
+        function Rasterizer:getAdvance() return self._font:getWidth("M") end
+        function Rasterizer:hasGlyphs(...) return self._font:hasGlyphs(...) end
+        function Rasterizer:getGlyphCount()
+            if not self._count then
+                local n = 0
+                for c = 32, 0x2FFF do if self._font:hasGlyphs(utf8char(c)) then n = n + 1 end end
+                self._count = n
+            end
+            return self._count
+        end
+        function Rasterizer:getGlyphData(glyph)
+            local ch = type(glyph) == "number" and utf8char(glyph) or tostring(glyph)
+            local f = self._font
+            local w = f:getWidth(ch)
+            local cp = type(glyph) == "number" and glyph or (utf8 and utf8.codepoint and utf8.codepoint(ch, 1)) or ch:byte(1)
+            return setmetatable({ _ch = ch, _cp = cp, _w = w, _h = f:getHeight(), _asc = f:getAscent() }, GlyphData)
+        end
+        function Rasterizer:type() return "Rasterizer" end
+        function Rasterizer:typeOf(t) return t == "Rasterizer" or t == "Object" end
+        function Rasterizer:release() return true end
+        function GlyphData:getGlyph() return self._cp end
+        function GlyphData:getGlyphString() return self._ch end
+        function GlyphData:getAdvance() return self._w end
+        function GlyphData:getWidth() return self._w end
+        function GlyphData:getHeight() return self._h end
+        function GlyphData:getDimensions() return self._w, self._h end
+        function GlyphData:getBearing() return 0, self._asc end
+        function GlyphData:getBoundingBox() return 0, 0, self._w, self._h end
+        function GlyphData:getFormat() return "la8" end
+        function GlyphData:getString() return "" end
+        function GlyphData:getSize() return 0 end
+        function GlyphData:clone() return setmetatable({ _ch = self._ch, _cp = self._cp, _w = self._w, _h = self._h, _asc = self._asc }, GlyphData) end
+        function GlyphData:type() return "GlyphData" end
+        function GlyphData:typeOf(t) return t == "GlyphData" or t == "Data" or t == "Object" end
+        function GlyphData:release() return true end
+        -- newFont(rasterizer): the Font it holds
+        local newFont = g.newFont
+        function g.newFont(a, ...)
+            if type(a) == "table" and getmetatable(a) == Rasterizer then return a._font end
+            return newFont(a, ...)
+        end
+    end
     love.video = love.video or {}
     -- (love.mouse.isCursorSupported: the virtual mouse answers)
     love.keyboard.getKeyFromScancode = function(sc) return sc end
