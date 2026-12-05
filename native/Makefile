@@ -18,7 +18,7 @@ $(filter-out src/physics/Box2D/%,$(PHYS_OBJS)): CXXFLAGS += -Os
 endif
 # main.o is rebuilt when PHYSICS changes since the last build (both players come from this one tree)
 $(shell [ "$$(cat .physics.stamp 2>/dev/null)" = "$(PHYSICS)" ] || echo "$(PHYSICS)" > .physics.stamp)
-OBJS = $(PHYS_OBJS) src/main.o src/engine.o src/audio.o src/mix.o src/lbit.o src/psp_exec.o src/lastrun.o src/cardfile.o src/pspurp_remote.o src/pspurp_controls.o $(addprefix $(LUADIR)/,$(addsuffix .o,$(LUA_SRCS)))
+OBJS = $(PHYS_OBJS) src/main.o src/engine.o src/audio.o src/mix.o src/lbit.o src/psp_exec.o src/lastrun.o src/cardfile.o src/pspurp_cardlock.o src/pspurp_remote.o src/pspurp_controls.o $(addprefix $(LUADIR)/,$(addsuffix .o,$(LUA_SRCS)))
 
 INCDIR = $(LUADIR)
 VERSION ?= dev
@@ -28,7 +28,10 @@ ASFLAGS = $(CFLAGS)
 LIBDIR =
 LIBS = $(PHYS_LIBS) -lpspusb -lpspgu -lpspge -lpspdisplay -lpspctrl -lpsppower -lpspaudiocodec -lpspaudio -lpsprtc -lpspvram -lpspmath -lz -lm
 # exit()/abort() (os.exit, a library assert, main returning) go through psp_leave / psp_fatal (main.c)
-LDFLAGS = -Wl,--wrap=exit,--wrap=abort,--wrap=memalign,--wrap=free
+# PSPURP card lock (pspurp_cardlock.c, shared with the HOME menu plugin when it is installed): every Memory Stick
+# write call of the program (libc's, Lua io's, ours) takes it per call; opens for writing refused below 1 MB free
+LDFLAGS = -Wl,--wrap=exit,--wrap=abort,--wrap=memalign,--wrap=free \
+	-Wl,--wrap=sceIoOpen,--wrap=sceIoClose,--wrap=sceIoWrite,--wrap=sceIoRemove,--wrap=sceIoRename,--wrap=sceIoMkdir,--wrap=sceIoRmdir
 
 BUILD_PRX = 1
 PSP_LARGE_MEMORY = 1
@@ -38,6 +41,7 @@ PSP_EBOOT_TITLE = PSPURP LOVE
 PSPSDK = $(shell psp-config --pspsdk-path)
 include $(PSPSDK)/lib/build.mak
 src/main.o: .physics.stamp
+src/pspurp_cardlock.o: CFLAGS += -DPCL_WRAP
 
 # Every import stub must sit in exactly one library entry, or the PSP never links that function (the emulator
 # hides it). Fails the build otherwise; fix by adding the function to a -Wl,-u first-pass list in LDFLAGS.

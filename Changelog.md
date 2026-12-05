@@ -4,6 +4,13 @@
 
 ### 2026-12-05
 
+- Native PSP: the shared PSPURP card lock (`native/src/pspurp_cardlock.{c,h}`, unchanged copy from pspurp-menu). With
+  the HOME menu plugin installed the lock is the plugin's (library PspurpCard: it holds it while open and through a
+  sleep, and takes it before it suspends the game's threads); without it (PPSSPP) a local one. Saves / config
+  (`lr_card_begin`) and log lines (lastrun.log, native_log.txt, the log writer thread) take it after the local locks,
+  and the build wraps `sceIoOpen/Close/Write/Remove/Rename/Mkdir/Rmdir`, so every other card write (libc, Lua `io`)
+  takes it per call and opens for writing are refused below 1 MB free. lastrun.log says which lock is in use
+  (`note=card lock: ...`).
 - Native PSP: `love.graphics.stencil` / `setStencilTest` work, on the GE stencil (= framebuffer alpha; 2 low bits in a
   canvas). Nothing changes for a game until it draws its first stencil.
 - Native PSP: Shader fallback. `newShader` keeps number uniforms and draws unshaded; solid-colour / tint / white-flash
